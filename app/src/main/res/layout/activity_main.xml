@@ -166,10 +166,35 @@
                     android:layout_marginTop="6dp"
                     android:text="Connect Stream &amp; Input" />
 
+                <FrameLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="220dp"
+                    android:layout_marginTop="8dp"
+                    android:background="#000000">
+
+                    <SurfaceView
+                        android:id="@+id/surfaceStreamVideo"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:clickable="true"
+                        android:focusable="true" />
+
+                    <TextView
+                        android:id="@+id/tvVideoStats"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_gravity="top|start"
+                        android:background="#80000000"
+                        android:padding="6dp"
+                        android:text="Video idle — tap Connect Stream &amp; Input"
+                        android:textColor="#FFFFFF"
+                        android:textSize="12sp" />
+                </FrameLayout>
+
                 <TextView
                     android:id="@+id/viewTouchpad"
                     android:layout_width="match_parent"
-                    android:layout_height="180dp"
+                    android:layout_height="140dp"
                     android:layout_marginTop="8dp"
                     android:background="#1E293B"
                     android:clickable="true"

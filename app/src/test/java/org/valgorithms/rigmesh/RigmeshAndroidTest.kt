@@ -1092,4 +1092,108 @@ class RigmeshAndroidTest {
             server.close()
         }
     }
+
+    @Test
+    fun annexBParserExtractsSpsPpsAndKeyframes() {
+        val sps = byteArrayOf(0x67, 0x42, 0xC0.toByte(), 0x14, 0x95.toByte())
+        val pps = byteArrayOf(0x68, 0xCE.toByte(), 0x3C, 0x80.toByte())
+        val idr = byteArrayOf(0x65, 0x88.toByte(), 0x84.toByte(), 0x00)
+        val pSlice = byteArrayOf(0x41, 0x9A.toByte(), 0x24)
+
+        val keyAu = byteArrayOf(0, 0, 0, 1) + sps +
+            byteArrayOf(0, 0, 1) + pps +
+            byteArrayOf(0, 0, 0, 1) + idr
+        val nals = org.valgorithms.rigmesh.stream.AnnexBParser.splitNalUnits(keyAu)
+        assertEquals(3, nals.size)
+        assertEquals(7, org.valgorithms.rigmesh.stream.AnnexBParser.h264NalType(nals[0]))
+        assertEquals(8, org.valgorithms.rigmesh.stream.AnnexBParser.h264NalType(nals[1]))
+        assertEquals(5, org.valgorithms.rigmesh.stream.AnnexBParser.h264NalType(nals[2]))
+
+        val spsPps = org.valgorithms.rigmesh.stream.AnnexBParser.extractH264SpsPps(keyAu)
+        assertTrue(spsPps != null)
+        assertArrayEquals(byteArrayOf(0, 0, 0, 1) + sps, spsPps!!.first)
+        assertArrayEquals(byteArrayOf(0, 0, 0, 1) + pps, spsPps.second)
+        assertTrue(org.valgorithms.rigmesh.stream.AnnexBParser.containsH264Keyframe(keyAu))
+
+        val pAu = byteArrayOf(0, 0, 0, 1) + pSlice
+        assertFalse(org.valgorithms.rigmesh.stream.AnnexBParser.containsH264Keyframe(pAu))
+        assertEquals(null, org.valgorithms.rigmesh.stream.AnnexBParser.extractH264SpsPps(pAu))
+    }
+
+    @Test
+    fun fullDuplexBackgroundUdpReceiverStreamsVideoWhileSendingHidAndRpcs() {
+        val clientId = DeviceIdentity.generate()
+        val serverId = DeviceIdentity.generate()
+        val pairTrust = TrustStore().apply {
+            trust(TrustedPeer(clientId.peerId, clientId.publicKey, "phone", setOf("observe", "stream_view", "input_pointer")))
+            trust(TrustedPeer(serverId.peerId, serverId.publicKey, "pc", setOf("observe", "stream_view", "input_pointer")))
+        }
+        val receivedHid = mutableListOf<org.valgorithms.rigmesh.peripherals.HidEvent>()
+        val server = org.valgorithms.rigmesh.wan.AndroidUdpLoopbackServer(
+            identity = serverId,
+            trustStore = pairTrust,
+            handler = { frame, _ ->
+                when (frame.header.optString("op")) {
+                    "peripheral_status" -> Frame(JSONObject().put("ok", true).put("driver", "native-hid-bridge"))
+                    else -> Frame(JSONObject().put("ok", true))
+                }
+            },
+            datagramHandler = { bytes, _ ->
+                receivedHid.add(org.valgorithms.rigmesh.peripherals.InputPacketCodec.decode(bytes))
+            },
+        )
+        val port = server.start("127.0.0.1", 0)
+        try {
+            org.valgorithms.rigmesh.wan.AndroidUdpTransportClient("127.0.0.1", port, clientId, pairTrust).use { udp ->
+                udp.connect()
+                val stream = org.valgorithms.rigmesh.stream.StreamReceiverClient(udpClient = udp)
+                val frames = mutableListOf<org.valgorithms.rigmesh.stream.EncodedMediaFrame>()
+                val latch = java.util.concurrent.CountDownLatch(2)
+                stream.onFrame { frame ->
+                    synchronized(frames) { frames.add(frame) }
+                    latch.countDown()
+                }
+                udp.startBackgroundReceiver()
+
+                val videoPayload = ByteArray(2400) { i -> ((i * 13 + 7) and 0xFF).toByte() }
+                val f1Frags = org.valgorithms.rigmesh.stream.MediaPacketCodec.fragment(
+                    org.valgorithms.rigmesh.stream.EncodedMediaFrame(
+                        org.valgorithms.rigmesh.stream.MediaTrack.VIDEO, 1L, 1000L, true, "h264", videoPayload
+                    ),
+                    1170,
+                )
+                val f2Frags = org.valgorithms.rigmesh.stream.MediaPacketCodec.fragment(
+                    org.valgorithms.rigmesh.stream.EncodedMediaFrame(
+                        org.valgorithms.rigmesh.stream.MediaTrack.VIDEO, 2L, 34000L, false, "h264", byteArrayOf(0, 0, 0, 1, 0x41, 1, 2, 3)
+                    ),
+                    1170,
+                )
+                f1Frags.forEach { assertTrue(server.sendDatagramToFirstPeer(it)) }
+
+                val peripherals = org.valgorithms.rigmesh.peripherals.PeripheralRemoteClient(udpClient = udp)
+                val mapper = org.valgorithms.rigmesh.peripherals.TouchGamepadMapper()
+                peripherals.sendEvent(mapper.pointerMoveRel(25, -10), preferDatagram = true)
+                val st = peripherals.status()
+                assertEquals("native-hid-bridge", st.getString("driver"))
+
+                f2Frags.forEach { assertTrue(server.sendDatagramToFirstPeer(it)) }
+                assertTrue(latch.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                synchronized(frames) {
+                    assertEquals(2, frames.size)
+                    assertTrue(frames[0].isKeyframe)
+                    assertArrayEquals(videoPayload, frames[0].payload)
+                }
+
+                val deadline = System.currentTimeMillis() + 1500L
+                while (receivedHid.isEmpty() && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(10)
+                }
+                assertEquals(1, receivedHid.size)
+                assertEquals(25, receivedHid[0].dx)
+                assertEquals(-10, receivedHid[0].dy)
+            }
+        } finally {
+            server.close()
+        }
+    }
 }
