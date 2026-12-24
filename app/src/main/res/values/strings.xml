@@ -3,4 +3,27 @@
     <string name="app_name">Rigmesh</string>
     <string name="accessibility_service_label">Rigmesh Remote Touch</string>
     <string name="accessibility_service_description">Allows paired Rigmesh PCs to send taps, swipes, and Back/Home/Recents only while phone screen sharing is active. Cannot read screen text or content.</string>
+    <string name="bsm_section_title">Server Ops (BSM)</string>
+    <string name="bsm_section_subtitle">Encrypted LAN/WAN operator panel (zero custom CA certs required)</string>
+    <string name="bsm_status_idle">Tap Refresh to load host headroom and regions.</string>
+    <string name="bsm_headroom_placeholder">Headroom: —</string>
+    <string name="bsm_btn_refresh">Refresh</string>
+    <string name="bsm_btn_stream_view">Stream View</string>
+    <string name="bsm_btn_estop">Emergency Stop (ESTOP)</string>
+    <string name="bsm_regions_empty">No regions loaded yet.</string>
+    <string name="bsm_action_wake">Wake</string>
+    <string name="bsm_action_restart">Restart</string>
+    <string name="bsm_action_stop">Stop</string>
+    <string name="bsm_confirm_stop_title">Confirm Region Stop</string>
+    <string name="bsm_confirm_stop_message">Stop region %1$s (%2$s)? Connected players will be disconnected.</string>
+    <string name="bsm_confirm_estop_title">Confirm Emergency Stop</string>
+    <string name="bsm_confirm_estop_message">Send bsm.estop to the paired host? This triggers an immediate panic stop.</string>
+    <string name="bsm_confirm_cancel">Cancel</string>
+    <string name="bsm_err_no_host">Enter a paired host:port before using Server Ops.</string>
+    <string name="bsm_err_not_paired">Pair or import a WAN invite before using Server Ops.</string>
+    <string name="bsm_err_invalid_port">Invalid port in %1$s.</string>
+    <string name="bsm_loading_snapshot">Refreshing BSM snapshot...</string>
+    <string name="bsm_loading_action">Sending %1$s for %2$s...</string>
+    <string name="bsm_loading_estop">Sending emergency stop (bsm.estop)...</string>
+    <string name="bsm_stream_launching">Launching live Stream View over encrypted UDP (no CA cert)...</string>
 </resources>

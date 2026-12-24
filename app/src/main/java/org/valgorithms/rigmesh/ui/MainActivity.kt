@@ -28,6 +28,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -40,16 +41,24 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.google.android.material.button.MaterialButton
 import com.google.android.material.switchmaterial.SwitchMaterial
 import com.google.android.material.textfield.TextInputEditText
 import org.json.JSONObject
 import org.valgorithms.rigmesh.R
+import org.valgorithms.rigmesh.bsm.BsmAction
+import org.valgorithms.rigmesh.bsm.BsmOperatorClient
+import org.valgorithms.rigmesh.bsm.BsmPanelSnapshot
+import org.valgorithms.rigmesh.bsm.BsmRegionState
 import org.valgorithms.rigmesh.hardware.AndroidHardwareDiscovery
 import org.valgorithms.rigmesh.peripherals.PeripheralRemoteClient
 import org.valgorithms.rigmesh.peripherals.TouchGamepadMapper
 import org.valgorithms.rigmesh.policy.MobileSharePolicy
+import org.valgorithms.rigmesh.protocol.PrivacySanitizer
+import org.valgorithms.rigmesh.security.DeviceIdentity
 import org.valgorithms.rigmesh.security.PairingManager
 import org.valgorithms.rigmesh.security.PersistentNodeStore
+import org.valgorithms.rigmesh.security.TrustStore
 import org.valgorithms.rigmesh.service.RigmeshHostStreamService
 import org.valgorithms.rigmesh.service.RigmeshInputAccessibilityService
 import org.valgorithms.rigmesh.service.RigmeshNodeService
@@ -85,6 +94,7 @@ import kotlin.math.hypot
 class MainActivity : AppCompatActivity() {
     private val decoderLock = Any()
     @Volatile private var activeUdpClient: AndroidUdpTransportClient? = null
+    @Volatile private var activeUdpEndpoint: String? = null
     @Volatile private var activePeripheralClient: PeripheralRemoteClient? = null
     @Volatile private var activeStreamClient: StreamReceiverClient? = null
     @Volatile private var activeStreamSessionId: String? = null
@@ -131,6 +141,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnScaleFullscreen: Button
     private lateinit var tvPhoneHostStatus: TextView
     private lateinit var btnTogglePhoneShare: Button
+    private lateinit var tvBsmStatus: TextView
+    private lateinit var tvBsmHeadroom: TextView
+    private lateinit var btnBsmRefresh: Button
+    private lateinit var btnBsmStreamView: Button
+    private lateinit var bsmRegionsContainer: LinearLayout
+    private lateinit var btnBsmEstop: Button
     private lateinit var nodeStore: PersistentNodeStore
     private lateinit var tvUpdateView: TextView
     private lateinit var swAutoUpdateView: SwitchMaterial
@@ -204,6 +220,12 @@ class MainActivity : AppCompatActivity() {
         val btnMouseRight = findViewById<Button>(R.id.btnMouseRight)
         tvPhoneHostStatus = findViewById(R.id.tvPhoneHostStatus)
         btnTogglePhoneShare = findViewById(R.id.btnTogglePhoneShare)
+        tvBsmStatus = findViewById(R.id.tvBsmStatus)
+        tvBsmHeadroom = findViewById(R.id.tvBsmHeadroom)
+        btnBsmRefresh = findViewById(R.id.btnBsmRefresh)
+        btnBsmStreamView = findViewById(R.id.btnBsmStreamView)
+        bsmRegionsContainer = findViewById(R.id.bsmRegionsContainer)
+        btnBsmEstop = findViewById(R.id.btnBsmEstop)
         val btnEnableAccessibility = findViewById<Button>(R.id.btnEnableAccessibility)
         val btnUpdate = findViewById<Button>(R.id.btnCheckUpdate)
 
@@ -549,6 +571,7 @@ class MainActivity : AppCompatActivity() {
                     activeVideoMime = mime
                     lastKeyframeFrame = null
                     activeUdpClient = udp
+                    activeUdpEndpoint = target
                     activeStreamClient = stream
                     activePeripheralClient = peripherals
                     activeStreamSessionId = sessionId.takeIf { it.isNotEmpty() }
@@ -961,6 +984,35 @@ class MainActivity : AppCompatActivity() {
                 }
                 runOnUiThread { tvPool.text = msg }
             }.start()
+        }
+
+        btnBsmRefresh.setOnClickListener {
+            refreshBsmSnapshot(store, identity, etHost)
+        }
+
+        btnBsmStreamView.setOnClickListener {
+            val target = resolveBsmTarget(store, etHost) ?: return@setOnClickListener
+            val msg = getString(R.string.bsm_stream_launching)
+            tvBsmStatus.text = msg
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            mainScrollView.post {
+                mainScrollView.smoothScrollTo(0, inlineVideoSlot.top)
+            }
+            if (activeStreamClient == null || activeUdpEndpoint != target.endpoint) {
+                btnConnectStream.performClick()
+            }
+        }
+
+        btnBsmEstop.setOnClickListener {
+            val target = resolveBsmTarget(store, etHost) ?: return@setOnClickListener
+            AlertDialog.Builder(this)
+                .setTitle(R.string.bsm_confirm_estop_title)
+                .setMessage(R.string.bsm_confirm_estop_message)
+                .setPositiveButton(R.string.bsm_btn_estop) { _, _ ->
+                    runBsmEstop(target, identity)
+                }
+                .setNegativeButton(R.string.bsm_confirm_cancel, null)
+                .show()
         }
 
         btnTogglePhoneShare.setOnClickListener {
@@ -1492,6 +1544,7 @@ class MainActivity : AppCompatActivity() {
         activeStreamClient = null
         activeStreamSessionId = null
         activeUdpClient = null
+        activeUdpEndpoint = null
         hostHidLive = false
         hostHidDriver = ""
         sentHidEvents.set(0L)
@@ -1546,6 +1599,247 @@ class MainActivity : AppCompatActivity() {
                 checkForUpdates(installedVersionName, tvUpdateView, manual = false)
             }
         }
+    }
+
+    private data class BsmTarget(
+        val endpoint: String,
+        val host: String,
+        val port: Int,
+        val trustStore: TrustStore,
+        val peerId: String?,
+    )
+
+    private fun resolveBsmTarget(store: PersistentNodeStore, etHost: TextInputEditText): BsmTarget? {
+        val target = etHost.text?.toString()?.trim().orEmpty()
+        if (target.isEmpty() || !target.contains(':')) {
+            val msg = getString(R.string.bsm_err_no_host)
+            tvBsmStatus.text = msg
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            return null
+        }
+        val currentTrust = store.loadTrustStore()
+        if (currentTrust.allPeers().none { !it.revoked }) {
+            val msg = getString(R.string.bsm_err_not_paired)
+            tvBsmStatus.text = msg
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            return null
+        }
+        val host = target.substringBeforeLast(':')
+        val port = target.substringAfterLast(':').toIntOrNull()
+        if (host.isBlank() || port == null || port !in 1..65535) {
+            val msg = getString(R.string.bsm_err_invalid_port, PrivacySanitizer.sanitizeString(target))
+            tvBsmStatus.text = msg
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            return null
+        }
+        val matchedPeerId = store.loadPeerEndpoints().entries.firstOrNull { it.value == target }?.key
+        return BsmTarget(
+            endpoint = target,
+            host = host,
+            port = port,
+            trustStore = currentTrust,
+            peerId = matchedPeerId,
+        )
+    }
+
+    private fun createBsmClient(target: BsmTarget, identity: DeviceIdentity): BsmOperatorClient {
+        val udp = activeUdpClient
+        return if (udp != null && udp.isConnected && activeUdpEndpoint == target.endpoint) {
+            BsmOperatorClient.fromUdp(udp)
+        } else {
+            BsmOperatorClient.fromTcp(AndroidPoolClient(identity, target.trustStore), target.host, target.port)
+        }
+    }
+
+    private fun refreshBsmSnapshot(
+        store: PersistentNodeStore,
+        identity: DeviceIdentity,
+        etHost: TextInputEditText,
+    ) {
+        val target = resolveBsmTarget(store, etHost) ?: return
+        btnBsmRefresh.isEnabled = false
+        tvBsmStatus.text = getString(R.string.bsm_loading_snapshot)
+        Thread {
+            val outcome = try {
+                val client = createBsmClient(target, identity)
+                Result.success(client.panelSnapshot(target.peerId))
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                btnBsmRefresh.isEnabled = true
+                outcome.onSuccess { snapshot ->
+                    applyBsmSnapshot(snapshot, store, identity, etHost)
+                }.onFailure { err ->
+                    val detail = PrivacySanitizer.sanitizeString(err.message ?: "offline")
+                    tvBsmStatus.text = "BSM refresh failed: $detail"
+                }
+            }
+        }.start()
+    }
+
+    private fun applyBsmSnapshot(
+        snapshot: BsmPanelSnapshot,
+        store: PersistentNodeStore,
+        identity: DeviceIdentity,
+        etHost: TextInputEditText,
+    ) {
+        tvBsmHeadroom.text = snapshot.hostMetrics.formatSummary()
+        if (!snapshot.ok) {
+            tvBsmStatus.text = "BSM error: ${snapshot.error ?: "rejected"} [${snapshot.provenance}]"
+            renderBsmRegions(emptyList(), store, identity, etHost)
+            return
+        }
+        val wanLabel = if (snapshot.wanReady) "WAN ready" else "LAN only"
+        tvBsmStatus.text = "${snapshot.regions.size} region(s) • $wanLabel • tunnels=${snapshot.tunnelsActive} [${snapshot.provenance}]"
+        renderBsmRegions(snapshot.regions, store, identity, etHost)
+    }
+
+    private fun renderBsmRegions(
+        regions: List<BsmRegionState>,
+        store: PersistentNodeStore,
+        identity: DeviceIdentity,
+        etHost: TextInputEditText,
+    ) {
+        bsmRegionsContainer.removeAllViews()
+        if (regions.isEmpty()) {
+            val emptyView = TextView(this).apply {
+                text = getString(R.string.bsm_regions_empty)
+            }
+            bsmRegionsContainer.addView(emptyView)
+            return
+        }
+        val density = resources.displayMetrics.density
+        val padPx = (6 * density).toInt()
+        val gapPx = (4 * density).toInt()
+
+        for (region in regions) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, padPx, 0, padPx)
+            }
+            val playersText = region.players?.toString() ?: "?"
+            val info = TextView(this).apply {
+                text = "${region.displayName} (${region.regionId}) • ${region.state} • players: $playersText [${region.provenance}]"
+            }
+            row.addView(info)
+
+            val buttonsRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = gapPx }
+            }
+
+            fun addActionButton(labelRes: Int, isDestructive: Boolean, onClick: () -> Unit) {
+                val btn = MaterialButton(
+                    this,
+                    null,
+                    com.google.android.material.R.attr.materialButtonOutlinedStyle,
+                ).apply {
+                    text = getString(labelRes)
+                    isAllCaps = false
+                    if (isDestructive) {
+                        setTextColor(0xFFB91C1C.toInt())
+                    }
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginEnd = gapPx
+                    }
+                    setOnClickListener { onClick() }
+                }
+                buttonsRow.addView(btn)
+            }
+
+            addActionButton(R.string.bsm_action_wake, isDestructive = false) {
+                val target = resolveBsmTarget(store, etHost) ?: return@addActionButton
+                runBsmRegionAction(target, identity, region, BsmAction.WAKE)
+            }
+            addActionButton(R.string.bsm_action_restart, isDestructive = false) {
+                val target = resolveBsmTarget(store, etHost) ?: return@addActionButton
+                runBsmRegionAction(target, identity, region, BsmAction.RESTART)
+            }
+            addActionButton(R.string.bsm_action_stop, isDestructive = true) {
+                val target = resolveBsmTarget(store, etHost) ?: return@addActionButton
+                AlertDialog.Builder(this)
+                    .setTitle(R.string.bsm_confirm_stop_title)
+                    .setMessage(getString(R.string.bsm_confirm_stop_message, region.displayName, region.regionId))
+                    .setPositiveButton(R.string.bsm_action_stop) { _, _ ->
+                        runBsmRegionAction(target, identity, region, BsmAction.STOP)
+                    }
+                    .setNegativeButton(R.string.bsm_confirm_cancel, null)
+                    .show()
+            }
+
+            row.addView(buttonsRow)
+            bsmRegionsContainer.addView(row)
+        }
+    }
+
+    private fun runBsmRegionAction(
+        target: BsmTarget,
+        identity: DeviceIdentity,
+        region: BsmRegionState,
+        action: BsmAction,
+    ) {
+        tvBsmStatus.text = getString(R.string.bsm_loading_action, action.wireValue, region.regionId)
+        Thread {
+            val outcome = try {
+                val client = createBsmClient(target, identity)
+                Result.success(client.regionAction(region.regionId, action, target.peerId))
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                outcome.onSuccess { res ->
+                    val msg = if (res.ok) {
+                        "${region.regionId}: ${res.status} — ${res.message} [${res.provenance}]"
+                    } else {
+                        "${region.regionId}: rejected — ${res.error ?: res.message} [${res.provenance}]"
+                    }
+                    tvBsmStatus.text = msg
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }.onFailure { err ->
+                    val detail = PrivacySanitizer.sanitizeString(err.message ?: "error")
+                    val msg = "BSM ${action.wireValue} failed: $detail"
+                    tvBsmStatus.text = msg
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun runBsmEstop(target: BsmTarget, identity: DeviceIdentity) {
+        btnBsmEstop.isEnabled = false
+        tvBsmStatus.text = getString(R.string.bsm_loading_estop)
+        Thread {
+            val outcome = try {
+                val client = createBsmClient(target, identity)
+                Result.success(client.estop())
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                btnBsmEstop.isEnabled = true
+                outcome.onSuccess { res ->
+                    val msg = if (res.ok) {
+                        "ESTOP ${res.status}: ${res.message} [${res.provenance}]"
+                    } else {
+                        "ESTOP rejected: ${res.error ?: res.message} [${res.provenance}]"
+                    }
+                    tvBsmStatus.text = msg
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                }.onFailure { err ->
+                    val detail = PrivacySanitizer.sanitizeString(err.message ?: "error")
+                    val msg = "ESTOP failed: $detail"
+                    tvBsmStatus.text = msg
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
     }
 
     private fun isPrivateLanHost(host: String): Boolean {
