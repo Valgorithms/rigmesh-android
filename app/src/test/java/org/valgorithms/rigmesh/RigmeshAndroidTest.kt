@@ -1196,4 +1196,79 @@ class RigmeshAndroidTest {
             server.close()
         }
     }
+
+    @Test
+    fun videoViewportLayoutPreservesAspectRatioAndSupportsFill() {
+        val fitLandscape = org.valgorithms.rigmesh.stream.VideoViewportLayout.computeSurfaceSize(
+            containerWidth = 2400,
+            containerHeight = 1080,
+            videoWidth = 1280,
+            videoHeight = 720,
+            scaleMode = org.valgorithms.rigmesh.stream.VideoScaleMode.FIT,
+        )
+        assertEquals(org.valgorithms.rigmesh.stream.ViewportSize(1920, 1080), fitLandscape)
+
+        val fitPortrait = org.valgorithms.rigmesh.stream.VideoViewportLayout.computeSurfaceSize(
+            containerWidth = 1080,
+            containerHeight = 2400,
+            videoWidth = 1280,
+            videoHeight = 720,
+            scaleMode = org.valgorithms.rigmesh.stream.VideoScaleMode.FIT,
+        )
+        assertEquals(org.valgorithms.rigmesh.stream.ViewportSize(1080, 607), fitPortrait)
+
+        val fillLandscape = org.valgorithms.rigmesh.stream.VideoViewportLayout.computeSurfaceSize(
+            containerWidth = 2400,
+            containerHeight = 1080,
+            videoWidth = 1280,
+            videoHeight = 720,
+            scaleMode = org.valgorithms.rigmesh.stream.VideoScaleMode.FILL,
+        )
+        assertEquals(org.valgorithms.rigmesh.stream.ViewportSize(2400, 1080), fillLandscape)
+
+        assertEquals(
+            org.valgorithms.rigmesh.stream.ViewportSize(0, 0),
+            org.valgorithms.rigmesh.stream.VideoViewportLayout.computeSurfaceSize(0, 1080, 1280, 720),
+        )
+        assertEquals(
+            org.valgorithms.rigmesh.stream.ViewportSize(0, 0),
+            org.valgorithms.rigmesh.stream.VideoViewportLayout.computeSurfaceSize(1920, -5, 1280, 720),
+        )
+        assertEquals(
+            org.valgorithms.rigmesh.stream.ViewportSize(2400, 1080),
+            org.valgorithms.rigmesh.stream.VideoViewportLayout.computeSurfaceSize(2400, 1080, 0, 720),
+        )
+    }
+
+    @Test
+    fun touchGestureClassifierDistinguishesSingleTapTwoFingerTapAndDrag() {
+        assertEquals(
+            org.valgorithms.rigmesh.stream.TouchTapAction.LEFT_CLICK,
+            org.valgorithms.rigmesh.stream.TouchGestureClassifier.classifyTap(1, 5f, 120L),
+        )
+        assertEquals(
+            org.valgorithms.rigmesh.stream.TouchTapAction.RIGHT_CLICK,
+            org.valgorithms.rigmesh.stream.TouchGestureClassifier.classifyTap(2, 12f, 200L),
+        )
+        assertEquals(
+            org.valgorithms.rigmesh.stream.TouchTapAction.NONE,
+            org.valgorithms.rigmesh.stream.TouchGestureClassifier.classifyTap(1, 24f, 120L),
+        )
+        assertEquals(
+            org.valgorithms.rigmesh.stream.TouchTapAction.NONE,
+            org.valgorithms.rigmesh.stream.TouchGestureClassifier.classifyTap(1, 5f, 300L),
+        )
+        assertEquals(
+            org.valgorithms.rigmesh.stream.TouchTapAction.NONE,
+            org.valgorithms.rigmesh.stream.TouchGestureClassifier.classifyTap(2, 35f, 200L),
+        )
+        assertEquals(
+            org.valgorithms.rigmesh.stream.TouchTapAction.NONE,
+            org.valgorithms.rigmesh.stream.TouchGestureClassifier.classifyTap(2, 10f, 350L),
+        )
+        assertEquals(
+            org.valgorithms.rigmesh.stream.TouchTapAction.NONE,
+            org.valgorithms.rigmesh.stream.TouchGestureClassifier.classifyTap(3, 4f, 100L),
+        )
+    }
 }
