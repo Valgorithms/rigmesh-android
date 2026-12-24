@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Rigmesh</string>
+    <string name="accessibility_service_label">Rigmesh Remote Touch</string>
+    <string name="accessibility_service_description">Allows paired Rigmesh PCs to send taps, swipes, and Back/Home/Recents only while phone screen sharing is active. Cannot read screen text or content.</string>
 </resources>

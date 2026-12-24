@@ -1271,4 +1271,225 @@ class RigmeshAndroidTest {
             org.valgorithms.rigmesh.stream.TouchGestureClassifier.classifyTap(3, 4f, 100L),
         )
     }
+
+    @Test
+    fun screenCaptureGeometryComputesEvenDivisibleBy16Dimensions() {
+        val portrait = org.valgorithms.rigmesh.stream.ScreenCaptureGeometry.computeEncodedSize(1080, 2400, 1280)
+        assertEquals(0, portrait.width % 16)
+        assertEquals(0, portrait.height % 16)
+        assertTrue(portrait.height <= 1280)
+        assertTrue(portrait.width < portrait.height)
+
+        val landscape = org.valgorithms.rigmesh.stream.ScreenCaptureGeometry.computeEncodedSize(2400, 1080, 1280)
+        assertEquals(0, landscape.width % 16)
+        assertEquals(0, landscape.height % 16)
+        assertEquals(1280, landscape.width)
+        assertTrue(landscape.width > landscape.height)
+
+        val small = org.valgorithms.rigmesh.stream.ScreenCaptureGeometry.computeEncodedSize(640, 360, 1280)
+        assertEquals(org.valgorithms.rigmesh.stream.CaptureSize(640, 352), small)
+
+        val fallback = org.valgorithms.rigmesh.stream.ScreenCaptureGeometry.computeEncodedSize(0, -1, 1280)
+        assertEquals(org.valgorithms.rigmesh.stream.CaptureSize(720, 1280), fallback)
+    }
+
+    @Test
+    fun androidTouchGestureTranslatorMapsAbsTapsSwipesWheelAndNavKeys() {
+        var clock = 1000L
+        val translator = org.valgorithms.rigmesh.peripherals.AndroidTouchGestureTranslator(
+            screenWidthProvider = { 1080 },
+            screenHeightProvider = { 2400 },
+            clockMsProvider = { clock },
+        )
+
+        translator.translate(
+            org.valgorithms.rigmesh.peripherals.HidEvent(
+                seq = 1,
+                timestampUs = 1,
+                kind = org.valgorithms.rigmesh.peripherals.InputEventKind.POINTER_MOVE_ABS,
+                dx = 32767,
+                dy = 32767,
+            )
+        )
+        assertEquals(
+            null,
+            translator.translate(
+                org.valgorithms.rigmesh.peripherals.HidEvent(
+                    seq = 2,
+                    timestampUs = 2,
+                    kind = org.valgorithms.rigmesh.peripherals.InputEventKind.POINTER_BUTTON,
+                    code = 0,
+                    pressed = true,
+                )
+            ),
+        )
+        clock = 1120L
+        translator.translate(
+            org.valgorithms.rigmesh.peripherals.HidEvent(
+                seq = 3,
+                timestampUs = 3,
+                kind = org.valgorithms.rigmesh.peripherals.InputEventKind.POINTER_MOVE_ABS,
+                dx = 32767,
+                dy = 16384,
+            )
+        )
+        val swipe = translator.translate(
+            org.valgorithms.rigmesh.peripherals.HidEvent(
+                seq = 4,
+                timestampUs = 4,
+                kind = org.valgorithms.rigmesh.peripherals.InputEventKind.POINTER_BUTTON,
+                code = 0,
+                pressed = false,
+            )
+        ) as org.valgorithms.rigmesh.peripherals.TranslatedAndroidAction.TouchStroke
+        assertEquals(120L, swipe.durationMs)
+        assertTrue(swipe.points.size >= 2)
+        assertTrue(swipe.points.last().y < swipe.points.first().y)
+
+        val scroll = translator.translate(
+            org.valgorithms.rigmesh.peripherals.HidEvent(
+                seq = 5,
+                timestampUs = 5,
+                kind = org.valgorithms.rigmesh.peripherals.InputEventKind.POINTER_WHEEL,
+                wheelY = -1,
+            )
+        ) as org.valgorithms.rigmesh.peripherals.TranslatedAndroidAction.TouchStroke
+        assertEquals(220L, scroll.durationMs)
+        assertTrue(scroll.points[1].y < scroll.points[0].y)
+
+        val rightBack = translator.translate(
+            org.valgorithms.rigmesh.peripherals.HidEvent(
+                seq = 6,
+                timestampUs = 6,
+                kind = org.valgorithms.rigmesh.peripherals.InputEventKind.POINTER_BUTTON,
+                code = 1,
+                pressed = true,
+            )
+        ) as org.valgorithms.rigmesh.peripherals.TranslatedAndroidAction.GlobalNav
+        assertEquals(org.valgorithms.rigmesh.peripherals.AndroidGlobalAction.BACK, rightBack.action)
+
+        val homeKey = translator.translate(
+            org.valgorithms.rigmesh.peripherals.HidEvent(
+                seq = 7,
+                timestampUs = 7,
+                kind = org.valgorithms.rigmesh.peripherals.InputEventKind.KEY_DOWN,
+                code = 0x4A,
+                pressed = true,
+            )
+        ) as org.valgorithms.rigmesh.peripherals.TranslatedAndroidAction.GlobalNav
+        assertEquals(org.valgorithms.rigmesh.peripherals.AndroidGlobalAction.HOME, homeKey.action)
+
+        val recentsKey = translator.translate(
+            org.valgorithms.rigmesh.peripherals.HidEvent(
+                seq = 8,
+                timestampUs = 8,
+                kind = org.valgorithms.rigmesh.peripherals.InputEventKind.KEY_DOWN,
+                code = 0x65,
+                pressed = true,
+            )
+        ) as org.valgorithms.rigmesh.peripherals.TranslatedAndroidAction.GlobalNav
+        assertEquals(org.valgorithms.rigmesh.peripherals.AndroidGlobalAction.RECENTS, recentsKey.action)
+    }
+
+    @Test
+    fun androidHostSessionControllerStreamsRmmsFramesAndEnforcesInputLease() {
+        val pcId = DeviceIdentity.generate()
+        val rogueId = DeviceIdentity.generate()
+        val trust = TrustStore().apply {
+            trust(TrustedPeer(pcId.peerId, pcId.publicKey, "pc", setOf("observe", "stream_view", "input_pointer")))
+        }
+        val actions = mutableListOf<org.valgorithms.rigmesh.peripherals.TranslatedAndroidAction>()
+        var keyframeRequests = 0
+        val translator = org.valgorithms.rigmesh.peripherals.AndroidTouchGestureTranslator(
+            screenWidthProvider = { 1080 },
+            screenHeightProvider = { 2400 },
+        )
+        val controller = org.valgorithms.rigmesh.service.AndroidHostSessionController(
+            localPeerId = "peer_android_host",
+            trustStoreProvider = { trust },
+            videoWidthProvider = { 720 },
+            videoHeightProvider = { 1280 },
+            isInputLiveProvider = { true },
+            gestureTranslator = translator,
+            onAction = { actions.add(it) },
+            onRequestKeyFrame = { keyframeRequests++ },
+        )
+
+        val rogueOpen = controller.handleFrame(Frame(JSONObject().put("op", "stream_open")), rogueId.peerId)
+        assertFalse(rogueOpen.header.optBoolean("ok", true))
+
+        val tapDatagram = org.valgorithms.rigmesh.peripherals.InputPacketCodec.encode(
+            org.valgorithms.rigmesh.peripherals.HidEvent(
+                seq = 1,
+                timestampUs = 10,
+                kind = org.valgorithms.rigmesh.peripherals.InputEventKind.POINTER_BUTTON,
+                code = 1,
+                pressed = true,
+            )
+        )
+        assertFalse(controller.handleDatagram(tapDatagram, pcId.peerId))
+        assertTrue(actions.isEmpty())
+
+        val openReply = controller.handleFrame(Frame(JSONObject().put("op", "stream_open")), pcId.peerId)
+        assertTrue(openReply.header.getBoolean("ok"))
+        assertEquals(1, keyframeRequests)
+        val sessionId = openReply.header.getJSONObject("session").getString("session_id")
+        assertTrue(controller.activeStreamPeerIds().contains(pcId.peerId))
+
+        val sentFrags = mutableListOf<ByteArray>()
+        val payload = ByteArray(1800) { i -> (i and 0xFF).toByte() }
+        val sentCount = controller.broadcastVideoFrame(
+            org.valgorithms.rigmesh.stream.EncodedMediaFrame(
+                track = org.valgorithms.rigmesh.stream.MediaTrack.VIDEO,
+                frameId = 1L,
+                ptsUs = 5000L,
+                isKeyframe = true,
+                codec = "h264",
+                payload = payload,
+                width = 720,
+                height = 1280,
+            )
+        ) { peerId, bytes ->
+            if (peerId == pcId.peerId) {
+                sentFrags.add(bytes)
+                true
+            } else {
+                false
+            }
+        }
+        assertEquals(2, sentCount)
+        val reassembler = org.valgorithms.rigmesh.stream.FrameReassembler()
+        var decoded: org.valgorithms.rigmesh.stream.EncodedMediaFrame? = null
+        for (frag in sentFrags) {
+            decoded = reassembler.ingest(frag, "h264", "opus") ?: decoded
+        }
+        assertTrue(decoded != null)
+        assertArrayEquals(payload, decoded!!.payload)
+
+        val leaseReply = controller.handleFrame(
+            Frame(JSONObject().put("op", "peripheral_lease_acquire").put("scopes", org.json.JSONArray(listOf("input_pointer")))),
+            pcId.peerId,
+        )
+        assertTrue(leaseReply.header.getBoolean("ok"))
+        val statusReply = controller.handleFrame(Frame(JSONObject().put("op", "peripheral_status")), pcId.peerId)
+        assertEquals("android-accessibility", statusReply.header.getString("driver"))
+        assertTrue(statusReply.header.getBoolean("live_input"))
+
+        assertTrue(controller.handleDatagram(tapDatagram, pcId.peerId))
+        assertEquals(1, actions.size)
+        val navDatagram = org.valgorithms.rigmesh.peripherals.InputPacketCodec.encode(
+            org.valgorithms.rigmesh.peripherals.HidEvent(
+                seq = 2,
+                timestampUs = 20,
+                kind = org.valgorithms.rigmesh.peripherals.InputEventKind.KEY_DOWN,
+                code = 0x4A,
+                pressed = true,
+            )
+        )
+        assertTrue(controller.handleDatagram(navDatagram, pcId.peerId))
+        assertEquals(2, actions.size)
+
+        controller.handleFrame(Frame(JSONObject().put("op", "stream_close").put("session_id", sessionId)), pcId.peerId)
+        assertTrue(controller.activeStreamPeerIds().isEmpty())
+    }
 }
