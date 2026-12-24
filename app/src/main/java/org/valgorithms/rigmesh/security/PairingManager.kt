@@ -32,7 +32,7 @@ object PairingManager {
     fun parseAndTrustPeer(offerJson: String, trustStore: TrustStore): TrustedPeer {
         val obj = JSONObject(offerJson)
         val claimedPeerId = obj.getString("peer_id").trim()
-        val pubB64 = obj.getString("public_key_b64").trim()
+        val pubB64 = obj.getString("public_key_b64").replace(Regex("\\s+"), "")
         val pubKey = Base64.getDecoder().decode(pubB64)
         require(pubKey.size == 32) { "Invalid Ed25519 public key length." }
 

@@ -6,9 +6,14 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.text.InputType
 import android.view.MotionEvent
+import android.view.View
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.switchmaterial.SwitchMaterial
@@ -27,6 +32,9 @@ import org.valgorithms.rigmesh.updater.ApkReleaseInfo
 import org.valgorithms.rigmesh.updater.GitHubApkUpdater
 import org.valgorithms.rigmesh.vgpu.AndroidPoolClient
 import org.valgorithms.rigmesh.wan.AndroidUdpTransportClient
+import org.valgorithms.rigmesh.wan.DiscoveredLanPeer
+import org.valgorithms.rigmesh.wan.LanPairingClient
+import org.valgorithms.rigmesh.wan.LanPairingCrypto
 import org.valgorithms.rigmesh.wan.WanInviteClient
 import java.io.File
 import kotlin.math.roundToInt
@@ -43,6 +51,9 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        val tvLanPairStatus = findViewById<TextView>(R.id.tvLanPairStatus)
+        val btnScanLan = findViewById<Button>(R.id.btnScanLan)
+        val btnSwitchHost = findViewById<Button>(R.id.btnSwitchHost)
         val tvHardware = findViewById<TextView>(R.id.tvHardwareStatus)
         val tvPool = findViewById<TextView>(R.id.tvPoolStatus)
         val tvStream = findViewById<TextView>(R.id.tvStreamStatus)
@@ -79,6 +90,70 @@ class MainActivity : AppCompatActivity() {
         )
         tvHardware.text = "ID: ${identity.peerId.take(14)} | Devices: ${inventory.getInt("device_count")} | Battery: ${snapshot.batteryPercent}% | ${verdict.reason}"
 
+        refreshPairedUi(store, tvLanPairStatus, tvPool, btnSwitchHost, etHost, overwriteHostField = false)
+
+        btnScanLan.setOnClickListener {
+            dismissKeyboard(etInvite)
+            btnScanLan.isEnabled = false
+            tvLanPairStatus.text = "Scanning local Wi-Fi for Rigmesh PCs..."
+            Toast.makeText(this, "Scanning LAN for Rigmesh devices...", Toast.LENGTH_SHORT).show()
+            Thread {
+                val found = try {
+                    LanPairingClient.discover(
+                        identity = identity,
+                        localLabel = "android-phone",
+                        discoveryPort = LanPairingCrypto.DEFAULT_DISCOVERY_PORT,
+                        timeoutMs = 1800,
+                    )
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+                runOnUiThread {
+                    btnScanLan.isEnabled = true
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    showDiscoveredPeersDialog(
+                        peers = found,
+                        store = store,
+                        identity = identity,
+                        tvLanPairStatus = tvLanPairStatus,
+                        tvPool = tvPool,
+                        tvStream = tvStream,
+                        btnSwitchHost = btnSwitchHost,
+                        btnScanLan = btnScanLan,
+                        etHost = etHost,
+                        swWorker = swWorker,
+                    )
+                }
+            }.start()
+        }
+
+        btnSwitchHost.setOnClickListener {
+            val endpoints = store.loadPeerEndpoints()
+            val trustPeers = store.loadTrustStore().allPeers().associateBy { it.peerId }
+            val entries = endpoints.entries.toList()
+            if (entries.isEmpty()) {
+                Toast.makeText(this, "No saved peer endpoints yet.", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val labels = entries.map { (peerId, ep) ->
+                val label = trustPeers[peerId]?.label ?: peerId.take(14)
+                "$label ($ep)"
+            }.toTypedArray()
+            AlertDialog.Builder(this)
+                .setTitle("Switch Paired Host")
+                .setItems(labels) { _, which ->
+                    val chosen = entries[which]
+                    store.saveLastHostEndpoint(chosen.value)
+                    etHost.setText(chosen.value)
+                    val label = trustPeers[chosen.key]?.label ?: chosen.key.take(14)
+                    val msg = "Selected $label (${chosen.value})"
+                    tvPool.text = msg
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+
         btnCopyOffer.setOnClickListener {
             val offer = PairingManager.createPairingOffer(
                 identity = identity,
@@ -87,7 +162,9 @@ class MainActivity : AppCompatActivity() {
             )
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("Rigmesh Pairing Offer", offer.toString()))
-            tvHardware.text = "Copied pairing offer (${identity.peerId.take(14)}) to clipboard."
+            val msg = "Copied pairing offer (${identity.peerId.take(14)}) to clipboard."
+            tvHardware.text = msg
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
 
         swWorker.setOnCheckedChangeListener { _, isChecked ->
@@ -107,43 +184,62 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnRedeemInvite.setOnClickListener {
-            val raw = etInvite.text?.toString()?.trim().orEmpty()
-            if (raw.isEmpty()) {
-                tvStream.text = "Paste a pairing offer JSON, WAN invite JSON bundle, or code first."
+            dismissKeyboard(etInvite)
+            val rawInput = etInvite.text?.toString()?.trim().orEmpty()
+            if (rawInput.isEmpty()) {
+                val msg = "Paste a pairing offer JSON, WAN invite JSON bundle, or code first."
+                tvStream.text = msg
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
+            val cleaned = extractJsonObjectOrRaw(rawInput)
             try {
-                if (raw.startsWith("{")) {
-                    val obj = JSONObject(raw)
+                if (cleaned.startsWith("{")) {
+                    val obj = JSONObject(cleaned)
                     if (obj.has("peer_id") && obj.has("public_key_b64")) {
                         val currentTrust = store.loadTrustStore()
-                        val peer = PairingManager.parseAndTrustPeer(raw, currentTrust)
+                        val peer = PairingManager.parseAndTrustPeer(cleaned, currentTrust)
                         store.saveTrustStore(currentTrust)
                         val endpoint = obj.optString("endpoint", "").trim()
                         if (endpoint.isNotEmpty()) {
+                            store.savePeerEndpoint(peer.peerId, endpoint)
                             etHost.setText(endpoint)
                         }
+                        etInvite.setText("")
                         val msg = "Paired with ${peer.label} (${peer.peerId.take(14)})"
                         tvStream.text = msg
-                        tvPool.text = msg
+                        refreshPairedUi(store, tvLanPairStatus, tvPool, btnSwitchHost, etHost, overwriteHostField = endpoint.isNotEmpty())
+                        restartWorkerIfEnabled(swWorker)
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                     } else {
-                        val bundle = WanInviteClient.parseInviteBundle(raw)
+                        val bundle = WanInviteClient.parseInviteBundle(cleaned)
                         val currentTrust = store.loadTrustStore()
                         val peer = WanInviteClient.trustHostFromInvite(bundle, currentTrust)
                         store.saveTrustStore(currentTrust)
                         if (!bundle.endpoint.isNullOrBlank()) {
+                            store.savePeerEndpoint(peer.peerId, bundle.endpoint)
                             etHost.setText(bundle.endpoint)
                         }
-                        tvStream.text = "Imported WAN invite for ${peer.peerId.take(14)} (max ${bundle.maxBitrateKbps} kbps)."
-                        tvPool.text = "Paired with ${peer.label} (${peer.peerId.take(14)})"
+                        etInvite.setText("")
+                        val msg = "Imported WAN invite for ${peer.label} (${peer.peerId.take(14)}, max ${bundle.maxBitrateKbps} kbps)."
+                        tvStream.text = msg
+                        refreshPairedUi(store, tvLanPairStatus, tvPool, btnSwitchHost, etHost, overwriteHostField = !bundle.endpoint.isNullOrBlank())
+                        restartWorkerIfEnabled(swWorker)
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                     }
-                } else if (WanInviteClient.isValidInviteCode(raw)) {
-                    tvStream.text = "Invite code format valid. Provide the host JSON bundle with endpoint and Ed25519 key to pair."
+                } else if (WanInviteClient.isValidInviteCode(cleaned)) {
+                    val msg = "Invite code format valid. Provide the host JSON bundle with endpoint and Ed25519 key to pair."
+                    tvStream.text = msg
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                 } else {
-                    tvStream.text = "Invalid invite format (expected XXXX-XXXX-XXXX-XXXX or JSON bundle)."
+                    val msg = "Invalid invite format (expected XXXX-XXXX-XXXX-XXXX or JSON bundle)."
+                    tvStream.text = msg
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                 }
-            } catch (e: Exception) {
-                tvStream.text = "Invite rejected: ${e.message ?: "invalid"}"
+            } catch (t: Throwable) {
+                val msg = "Invite rejected: ${t.message ?: "invalid"}"
+                tvStream.text = msg
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             }
         }
 
@@ -298,15 +394,16 @@ class MainActivity : AppCompatActivity() {
                     return@runOnUiThread
                 }
                 val rel = check.release
-                val hasInstallableAsset = check.updateAvailable
-                    && rel != null
-                    && !rel.apkName.isNullOrBlank()
-                    && !rel.apkName.contains("-unsigned", ignoreCase = true)
-                    && !rel.apkUrl.isNullOrBlank()
-                    && !rel.sha256.isNullOrBlank()
-                if (hasInstallableAsset && rel != null) {
+                val installableRel = rel?.takeIf {
+                    check.updateAvailable
+                        && !it.apkName.isNullOrBlank()
+                        && !it.apkName.contains("-unsigned", ignoreCase = true)
+                        && !it.apkUrl.isNullOrBlank()
+                        && !it.sha256.isNullOrBlank()
+                }
+                if (installableRel != null) {
                     tvUpdate.text = check.message
-                    promptInstallUpdate(rel, tvUpdate)
+                    promptInstallUpdate(installableRel, tvUpdate)
                 } else if (!silentIfUpToDate) {
                     tvUpdate.text = if (check.updateAvailable && rel?.apkName.isNullOrBlank()) {
                         "Update ${check.latestVersion} found, but no signed installable APK is published yet."
@@ -316,6 +413,215 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }.start()
+    }
+
+    private fun refreshPairedUi(
+        store: PersistentNodeStore,
+        tvLanPairStatus: TextView,
+        tvPool: TextView,
+        btnSwitchHost: Button,
+        etHost: TextInputEditText,
+        overwriteHostField: Boolean,
+    ) {
+        val activePeers = store.loadTrustStore().allPeers().filter { !it.revoked }
+        val endpoints = store.loadPeerEndpoints()
+        val lastHost = store.loadLastHostEndpoint()
+        if (activePeers.isEmpty()) {
+            tvLanPairStatus.text = "Not paired yet. Start pairing on a PC, then tap Scan."
+            btnSwitchHost.visibility = View.GONE
+            return
+        }
+        val names = activePeers.joinToString(", ") { it.label }
+        val summary = "Paired with ${activePeers.size} device(s): $names"
+        tvLanPairStatus.text = summary
+        tvPool.text = summary
+        btnSwitchHost.visibility = if (endpoints.isNotEmpty()) View.VISIBLE else View.GONE
+        if (!lastHost.isNullOrBlank() && (overwriteHostField || etHost.text.isNullOrBlank())) {
+            etHost.setText(lastHost)
+        }
+    }
+
+    private fun showDiscoveredPeersDialog(
+        peers: List<DiscoveredLanPeer>,
+        store: PersistentNodeStore,
+        identity: org.valgorithms.rigmesh.security.DeviceIdentity,
+        tvLanPairStatus: TextView,
+        tvPool: TextView,
+        tvStream: TextView,
+        btnSwitchHost: Button,
+        btnScanLan: Button,
+        etHost: TextInputEditText,
+        swWorker: SwitchMaterial,
+    ) {
+        if (peers.isEmpty()) {
+            tvLanPairStatus.text = "No Rigmesh PCs responded on Wi-Fi yet."
+            AlertDialog.Builder(this)
+                .setTitle("No PCs Found")
+                .setMessage("Make sure scripts\\start-windows.ps1 -Pair (or php bin/rigmesh pair-lan) is running on your PC on the same Wi-Fi network, and Private-network firewall rules allow UDP 45121.")
+                .setPositiveButton("Retry") { _, _ -> btnScanLan.performClick() }
+                .setNeutralButton("Enter IP Manually") { _, _ ->
+                    showManualIpDialog(store, identity, tvLanPairStatus, tvPool, tvStream, btnSwitchHost, etHost, swWorker)
+                }
+                .setNegativeButton("Close", null)
+                .show()
+            return
+        }
+        tvLanPairStatus.text = "Found ${peers.size} device(s) on LAN. Select one to pair."
+        val labels = peers.map { p ->
+            val badge = if (p.pairingOpen) " [PAIRING OPEN]" else " [open --pair on PC]"
+            "${p.label} (${p.osEnv}, ${p.peerId.take(14)})$badge"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Select Rigmesh Device")
+            .setItems(labels) { _, which ->
+                val chosen = peers[which]
+                showPinEntryDialog(
+                    targetHost = chosen.hostIp,
+                    displayName = chosen.label,
+                    discoveryPort = chosen.discoveryPort,
+                    expectedPeerId = chosen.peerId,
+                    store = store,
+                    identity = identity,
+                    tvLanPairStatus = tvLanPairStatus,
+                    tvPool = tvPool,
+                    tvStream = tvStream,
+                    btnSwitchHost = btnSwitchHost,
+                    etHost = etHost,
+                    swWorker = swWorker,
+                )
+            }
+            .setNeutralButton("Enter IP Manually") { _, _ ->
+                showManualIpDialog(store, identity, tvLanPairStatus, tvPool, tvStream, btnSwitchHost, etHost, swWorker)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showManualIpDialog(
+        store: PersistentNodeStore,
+        identity: org.valgorithms.rigmesh.security.DeviceIdentity,
+        tvLanPairStatus: TextView,
+        tvPool: TextView,
+        tvStream: TextView,
+        btnSwitchHost: Button,
+        etHost: TextInputEditText,
+        swWorker: SwitchMaterial,
+    ) {
+        val input = EditText(this).apply {
+            hint = "PC LAN IP (e.g. 192.168.1.25)"
+            inputType = InputType.TYPE_CLASS_TEXT
+            setPadding(48, 32, 48, 24)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Pair by IP Address")
+            .setView(input)
+            .setPositiveButton("Next (PIN)") { _, _ ->
+                val host = input.text?.toString()?.trim().orEmpty()
+                if (host.isEmpty()) {
+                    Toast.makeText(this, "Enter an IP address first.", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                showPinEntryDialog(
+                    targetHost = host,
+                    displayName = host,
+                    discoveryPort = LanPairingCrypto.DEFAULT_DISCOVERY_PORT,
+                    expectedPeerId = null,
+                    store = store,
+                    identity = identity,
+                    tvLanPairStatus = tvLanPairStatus,
+                    tvPool = tvPool,
+                    tvStream = tvStream,
+                    btnSwitchHost = btnSwitchHost,
+                    etHost = etHost,
+                    swWorker = swWorker,
+                )
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showPinEntryDialog(
+        targetHost: String,
+        displayName: String,
+        discoveryPort: Int,
+        expectedPeerId: String?,
+        store: PersistentNodeStore,
+        identity: org.valgorithms.rigmesh.security.DeviceIdentity,
+        tvLanPairStatus: TextView,
+        tvPool: TextView,
+        tvStream: TextView,
+        btnSwitchHost: Button,
+        etHost: TextInputEditText,
+        swWorker: SwitchMaterial,
+    ) {
+        val pinInput = EditText(this).apply {
+            hint = "6-digit PIN"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setPadding(48, 32, 48, 24)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Pair with $displayName")
+            .setMessage("Enter the 6-digit PIN shown on $displayName.")
+            .setView(pinInput)
+            .setPositiveButton("Pair") { _, _ ->
+                val rawPin = pinInput.text?.toString()?.trim().orEmpty()
+                tvLanPairStatus.text = "Verifying 6-digit PIN with $displayName..."
+                Thread {
+                    val outcome = try {
+                        val trust = store.loadTrustStore()
+                        val res = LanPairingClient.pairWithPin(
+                            identity = identity,
+                            trustStore = trust,
+                            localLabel = "android-phone",
+                            targetHost = targetHost,
+                            discoveryPort = discoveryPort,
+                            pin = rawPin,
+                            expectedHostPeerId = expectedPeerId,
+                        )
+                        store.saveTrustStore(trust)
+                        store.savePeerEndpoint(res.peer.peerId, res.hostEndpoint)
+                        Result.success(res)
+                    } catch (t: Throwable) {
+                        Result.failure(t)
+                    }
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        outcome.onSuccess { res ->
+                            val msg = "Paired with ${res.peer.label} (${res.peer.peerId.take(14)})"
+                            tvStream.text = msg
+                            refreshPairedUi(store, tvLanPairStatus, tvPool, btnSwitchHost, etHost, overwriteHostField = true)
+                            restartWorkerIfEnabled(swWorker)
+                            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                        }.onFailure { err ->
+                            val msg = "PIN pairing failed: ${err.message ?: "error"}"
+                            tvLanPairStatus.text = msg
+                            tvStream.text = msg
+                            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }.start()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun restartWorkerIfEnabled(swWorker: SwitchMaterial) {
+        if (!swWorker.isChecked) return
+        startService(Intent(this, RigmeshNodeService::class.java).apply { action = RigmeshNodeService.ACTION_STOP })
+        startService(Intent(this, RigmeshNodeService::class.java).apply { action = RigmeshNodeService.ACTION_START })
+    }
+
+    private fun dismissKeyboard(view: View) {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(view.windowToken, 0)
+    }
+
+    private fun extractJsonObjectOrRaw(input: String): String {
+        val stripped = input.removePrefix("\uFEFF").trim()
+        if (stripped.startsWith("{")) return stripped
+        val start = stripped.indexOf('{')
+        val end = stripped.lastIndexOf('}')
+        return if (start >= 0 && end > start) stripped.substring(start, end + 1) else stripped
     }
 
     private fun disconnectRemoteSession() {
