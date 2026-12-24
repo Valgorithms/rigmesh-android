@@ -5,21 +5,35 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Bundle
 import android.text.InputType
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.google.android.material.switchmaterial.SwitchMaterial
 import com.google.android.material.textfield.TextInputEditText
 import org.json.JSONObject
@@ -31,10 +45,16 @@ import org.valgorithms.rigmesh.policy.MobileSharePolicy
 import org.valgorithms.rigmesh.security.PairingManager
 import org.valgorithms.rigmesh.security.PersistentNodeStore
 import org.valgorithms.rigmesh.service.RigmeshNodeService
+import org.valgorithms.rigmesh.stream.AnnexBParser
+import org.valgorithms.rigmesh.stream.EncodedMediaFrame
 import org.valgorithms.rigmesh.stream.HardwareVideoDecoder
 import org.valgorithms.rigmesh.stream.MediaTrack
 import org.valgorithms.rigmesh.stream.ReceiverFeedbackStats
 import org.valgorithms.rigmesh.stream.StreamReceiverClient
+import org.valgorithms.rigmesh.stream.TouchGestureClassifier
+import org.valgorithms.rigmesh.stream.TouchTapAction
+import org.valgorithms.rigmesh.stream.VideoScaleMode
+import org.valgorithms.rigmesh.stream.VideoViewportLayout
 import org.valgorithms.rigmesh.updater.ApkReleaseInfo
 import org.valgorithms.rigmesh.updater.GitHubApkUpdater
 import org.valgorithms.rigmesh.vgpu.AndroidPoolClient
@@ -51,16 +71,24 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.hypot
 
 class MainActivity : AppCompatActivity() {
+    private val decoderLock = Any()
     @Volatile private var activeUdpClient: AndroidUdpTransportClient? = null
     @Volatile private var activePeripheralClient: PeripheralRemoteClient? = null
     @Volatile private var activeStreamClient: StreamReceiverClient? = null
     @Volatile private var activeStreamSessionId: String? = null
     @Volatile private var activeSurface: Surface? = null
     @Volatile private var videoDecoder: HardwareVideoDecoder? = null
+    @Volatile private var activeVideoMime: String = MediaFormat.MIMETYPE_VIDEO_AVC
+    @Volatile private var lastKeyframeFrame: EncodedMediaFrame? = null
     @Volatile private var videoWidth: Int = 1280
     @Volatile private var videoHeight: Int = 720
     @Volatile private var hostHidLive: Boolean = false
     @Volatile private var hostHidDriver: String = ""
+    private var isFullscreen: Boolean = false
+    private var fullscreenLandscape: Boolean = true
+    private var hudVisible: Boolean = true
+    private var videoScaleMode: VideoScaleMode = VideoScaleMode.FIT
+    private var originalCutoutMode: Int = 0
     private var feedbackFuture: ScheduledFuture<*>? = null
     private val sentHidEvents = AtomicLong(0L)
     private val decodedVideoFrames = AtomicLong(0L)
@@ -68,10 +96,28 @@ class MainActivity : AppCompatActivity() {
     private val feedbackExecutor = Executors.newSingleThreadScheduledExecutor()
     private val inputMapper = TouchGamepadMapper()
 
+    private lateinit var mainScrollView: ScrollView
+    private lateinit var inlineVideoSlot: FrameLayout
+    private lateinit var videoViewportFrame: FrameLayout
+    private lateinit var surfaceStreamVideo: SurfaceView
+    private lateinit var tvVideoStats: TextView
+    private lateinit var fullscreenOverlay: FrameLayout
+    private lateinit var fullscreenVideoSlot: FrameLayout
+    private lateinit var fullscreenHudBar: HorizontalScrollView
+    private lateinit var btnShowHud: Button
+    private lateinit var btnScaleFullscreen: Button
+
+    private val backPressedCallback = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() {
+            exitFullscreen()
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        onBackPressedDispatcher.addCallback(this, backPressedCallback)
 
         val tvLanPairStatus = findViewById<TextView>(R.id.tvLanPairStatus)
         val btnScanLan = findViewById<Button>(R.id.btnScanLan)
@@ -87,13 +133,44 @@ class MainActivity : AppCompatActivity() {
         val btnOffload = findViewById<Button>(R.id.btnOffloadTest)
         val btnRedeemInvite = findViewById<Button>(R.id.btnRedeemInvite)
         val btnConnectStream = findViewById<Button>(R.id.btnConnectStream)
-        val surfaceStreamVideo = findViewById<SurfaceView>(R.id.surfaceStreamVideo)
-        val tvVideoStats = findViewById<TextView>(R.id.tvVideoStats)
+        mainScrollView = findViewById(R.id.mainScrollView)
+        inlineVideoSlot = findViewById(R.id.inlineVideoSlot)
+        videoViewportFrame = findViewById(R.id.videoViewportFrame)
+        surfaceStreamVideo = findViewById(R.id.surfaceStreamVideo)
+        tvVideoStats = findViewById(R.id.tvVideoStats)
+        val btnFullscreen = findViewById<Button>(R.id.btnFullscreen)
+        fullscreenOverlay = findViewById(R.id.fullscreenOverlay)
+        fullscreenVideoSlot = findViewById(R.id.fullscreenVideoSlot)
+        val fullscreenHudWrapper = findViewById<FrameLayout>(R.id.fullscreenHudWrapper)
+        fullscreenHudBar = findViewById(R.id.fullscreenHudBar)
+        btnShowHud = findViewById(R.id.btnShowHud)
+        val btnFsMouseLeft = findViewById<Button>(R.id.btnFsMouseLeft)
+        val btnFsMouseRight = findViewById<Button>(R.id.btnFsMouseRight)
+        btnScaleFullscreen = findViewById(R.id.btnScaleFullscreen)
+        val btnRotateFullscreen = findViewById<Button>(R.id.btnRotateFullscreen)
+        val btnHideHud = findViewById<Button>(R.id.btnHideHud)
+        val btnExitFullscreen = findViewById<Button>(R.id.btnExitFullscreen)
+        val btnFsDisconnect = findViewById<Button>(R.id.btnFsDisconnect)
         val btnPanicRelease = findViewById<Button>(R.id.btnPanicRelease)
         val viewTouchpad = findViewById<TextView>(R.id.viewTouchpad)
         val btnMouseLeft = findViewById<Button>(R.id.btnMouseLeft)
         val btnMouseRight = findViewById<Button>(R.id.btnMouseRight)
         val btnUpdate = findViewById<Button>(R.id.btnCheckUpdate)
+
+        val baseHudPadPx = (8 * resources.displayMetrics.density).toInt()
+        ViewCompat.setOnApplyWindowInsetsListener(fullscreenHudWrapper) { view, insets ->
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            view.setPadding(
+                baseHudPadPx + cutout.left,
+                baseHudPadPx + cutout.top,
+                baseHudPadPx + cutout.right,
+                baseHudPadPx + cutout.bottom,
+            )
+            insets
+        }
+        videoViewportFrame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            updateVideoSurfaceLayout()
+        }
 
         val installedVersion = try {
             packageManager.getPackageInfo(packageName, 0).versionName ?: "0.2.0"
@@ -269,30 +346,69 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        fun attachVideoDecoderIfReady(surface: Surface?, width: Int, height: Int, codecMime: String = MediaFormat.MIMETYPE_VIDEO_AVC) {
-            videoDecoder?.release()
-            videoDecoder = null
-            if (surface == null) return
-            videoWidth = width
-            videoHeight = height
-            videoDecoder = HardwareVideoDecoder(
-                surface = surface,
-                codecMime = codecMime,
-                initialWidth = width,
-                initialHeight = height,
-                onFormatChanged = { w, h ->
-                    videoWidth = w
-                    videoHeight = h
-                },
-            )
+        fun attachVideoDecoderIfReady(
+            surface: Surface?,
+            width: Int,
+            height: Int,
+            codecMime: String = activeVideoMime,
+        ) {
+            val created: HardwareVideoDecoder?
+            val cachedKey: EncodedMediaFrame?
+            val streamForIdr: StreamReceiverClient?
+            val sidForIdr: String?
+            synchronized(decoderLock) {
+                videoDecoder?.release()
+                videoDecoder = null
+                if (surface == null) return
+                activeVideoMime = codecMime
+                videoWidth = width
+                videoHeight = height
+                created = HardwareVideoDecoder(
+                    surface = surface,
+                    codecMime = codecMime,
+                    initialWidth = width,
+                    initialHeight = height,
+                    onFormatChanged = { w, h ->
+                        videoWidth = w
+                        videoHeight = h
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                updateVideoSurfaceLayout()
+                            }
+                        }
+                    },
+                )
+                videoDecoder = created
+                cachedKey = lastKeyframeFrame
+                streamForIdr = activeStreamClient
+                sidForIdr = activeStreamSessionId
+            }
+            if (streamForIdr != null) {
+                feedbackExecutor.execute {
+                    val currentDec = synchronized(decoderLock) { videoDecoder }
+                    if (cachedKey != null && created != null && currentDec === created) {
+                        created.primeWithKeyframe(cachedKey)
+                    }
+                    if (!sidForIdr.isNullOrEmpty() && activeStreamClient === streamForIdr) {
+                        try {
+                            streamForIdr.requestIdr(sidForIdr)
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
         }
 
         surfaceStreamVideo.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 activeSurface = holder.surface
-                if (activeStreamClient != null && videoDecoder == null) {
-                    attachVideoDecoderIfReady(holder.surface, videoWidth, videoHeight)
+                if (activeStreamClient != null) {
+                    val needsAttach = synchronized(decoderLock) { videoDecoder == null }
+                    if (needsAttach) {
+                        attachVideoDecoderIfReady(holder.surface, videoWidth, videoHeight, activeVideoMime)
+                    }
                 }
+                updateVideoSurfaceLayout()
             }
 
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -300,8 +416,10 @@ class MainActivity : AppCompatActivity() {
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 activeSurface = null
-                videoDecoder?.release()
-                videoDecoder = null
+                synchronized(decoderLock) {
+                    videoDecoder?.release()
+                    videoDecoder = null
+                }
             }
         })
 
@@ -365,6 +483,8 @@ class MainActivity : AppCompatActivity() {
                     hostHidDriver = driver
                     videoWidth = width
                     videoHeight = height
+                    activeVideoMime = mime
+                    lastKeyframeFrame = null
                     activeUdpClient = udp
                     activeStreamClient = stream
                     activePeripheralClient = peripherals
@@ -375,10 +495,14 @@ class MainActivity : AppCompatActivity() {
                     var fpsWindowFrames = 0
                     stream.onFrame { frame ->
                         if (frame.track != MediaTrack.VIDEO) return@onFrame
-                        if (stream.reassembler.needsIdrRecovery()) {
-                            videoDecoder?.requestKeyframeWait()
+                        if (frame.isKeyframe || AnnexBParser.containsH264Keyframe(frame.payload)) {
+                            lastKeyframeFrame = frame
                         }
-                        videoDecoder?.decodeFrame(frame)
+                        val dec = synchronized(decoderLock) { videoDecoder }
+                        if (stream.reassembler.needsIdrRecovery()) {
+                            dec?.requestKeyframeWait()
+                        }
+                        dec?.decodeFrame(frame)
                         val total = decodedVideoFrames.incrementAndGet()
                         fpsWindowFrames++
                         if (total == 1L || fpsWindowFrames >= 15) {
@@ -421,9 +545,12 @@ class MainActivity : AppCompatActivity() {
 
                     val modeText = if (isLive) "LIVE" else "DRY-RUN: $driver"
                     runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        updateVideoSurfaceLayout()
                         tvVideoStats.text = "Waiting for keyframe (${width}x${height})..."
                         viewTouchpad.text = if (isLive) {
-                            "Remote Touchpad LIVE\nDrag video or pad • Tap to click"
+                            "Remote Touchpad LIVE\nTap = Left Click • 2-Finger Tap = Right Click"
                         } else {
                             "Touchpad Connected (HOST DRY-RUN: $driver)\nRestart PC with -LiveHid to move cursor"
                         }
@@ -451,7 +578,7 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 if (isFinishing || isDestroyed || activePeripheralClient == null) return@runOnUiThread
                 viewTouchpad.text = if (hostHidLive) {
-                    "Remote Touchpad LIVE ($count events sent)\nDrag video or pad • Tap to click"
+                    "Remote Touchpad LIVE ($count events sent)\nTap = Left Click • 2-Finger Tap = Right Click"
                 } else {
                     "Touchpad Connected (HOST DRY-RUN: $hostHidDriver)\n$count events sent • Restart PC with -LiveHid"
                 }
@@ -459,6 +586,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         fun attachTouchpadListener(targetView: View) {
+            var activePointerId = MotionEvent.INVALID_POINTER_ID
+            var maxPointerCount = 0
             var lastX = 0f
             var lastY = 0f
             var remX = 0f
@@ -476,47 +605,99 @@ class MainActivity : AppCompatActivity() {
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         v.parent?.requestDisallowInterceptTouchEvent(true)
-                        lastX = ev.x
-                        lastY = ev.y
+                        activePointerId = ev.getPointerId(0)
+                        maxPointerCount = 1
+                        lastX = ev.getX(0)
+                        lastY = ev.getY(0)
                         remX = 0f
                         remY = 0f
                         movedTotal = 0f
                         downTimeMs = ev.eventTime
                         true
                     }
+                    MotionEvent.ACTION_POINTER_DOWN -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                        if (ev.pointerCount > maxPointerCount) {
+                            maxPointerCount = ev.pointerCount
+                        }
+                        true
+                    }
                     MotionEvent.ACTION_MOVE -> {
                         v.parent?.requestDisallowInterceptTouchEvent(true)
-                        val stepX = ev.x - lastX
-                        val stepY = ev.y - lastY
-                        lastX = ev.x
-                        lastY = ev.y
-                        movedTotal += hypot(stepX.toDouble(), stepY.toDouble()).toFloat()
-                        remX += stepX
-                        remY += stepY
-                        val dx = remX.toInt()
-                        val dy = remY.toInt()
-                        remX -= dx
-                        remY -= dy
-                        if (dx != 0 || dy != 0) {
-                            val hid = inputMapper.pointerMoveRel(dx, dy)
-                            val count = sentHidEvents.incrementAndGet()
-                            hidSendExecutor.execute {
-                                try {
-                                    peripherals.sendEvent(hid, preferDatagram = true)
-                                } catch (_: Exception) {
+                        if (ev.pointerCount == 1) {
+                            val idx = ev.findPointerIndex(activePointerId)
+                            if (idx < 0) {
+                                activePointerId = ev.getPointerId(0)
+                                lastX = ev.getX(0)
+                                lastY = ev.getY(0)
+                                return@setOnTouchListener true
+                            }
+                            val stepX = ev.getX(idx) - lastX
+                            val stepY = ev.getY(idx) - lastY
+                            lastX = ev.getX(idx)
+                            lastY = ev.getY(idx)
+                            movedTotal += hypot(stepX.toDouble(), stepY.toDouble()).toFloat()
+                            remX += stepX
+                            remY += stepY
+                            val dx = remX.toInt()
+                            val dy = remY.toInt()
+                            remX -= dx
+                            remY -= dy
+                            if (dx != 0 || dy != 0) {
+                                val hid = inputMapper.pointerMoveRel(dx, dy)
+                                val count = sentHidEvents.incrementAndGet()
+                                hidSendExecutor.execute {
+                                    try {
+                                        peripherals.sendEvent(hid, preferDatagram = true)
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                                if (count == 1L || count % 10L == 0L) {
+                                    updateTouchpadLabel(count)
                                 }
                             }
-                            if (count == 1L || count % 10L == 0L) {
-                                updateTouchpadLabel(count)
+                        } else {
+                            val idx = ev.findPointerIndex(activePointerId)
+                            if (idx >= 0) {
+                                val stepX = ev.getX(idx) - lastX
+                                val stepY = ev.getY(idx) - lastY
+                                lastX = ev.getX(idx)
+                                lastY = ev.getY(idx)
+                                movedTotal += hypot(stepX.toDouble(), stepY.toDouble()).toFloat()
+                            }
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_POINTER_UP -> {
+                        val upIndex = ev.actionIndex
+                        val upPointerId = ev.getPointerId(upIndex)
+                        if (upPointerId == activePointerId) {
+                            val newIndex = if (upIndex == 0) 1 else 0
+                            if (newIndex < ev.pointerCount) {
+                                activePointerId = ev.getPointerId(newIndex)
+                                lastX = ev.getX(newIndex)
+                                lastY = ev.getY(newIndex)
+                                remX = 0f
+                                remY = 0f
                             }
                         }
                         true
                     }
                     MotionEvent.ACTION_UP -> {
                         v.parent?.requestDisallowInterceptTouchEvent(false)
-                        if (movedTotal < 18f && (ev.eventTime - downTimeMs) < 260L) {
-                            val down = inputMapper.pointerButton(0, true)
-                            val up = inputMapper.pointerButton(0, false)
+                        val action = TouchGestureClassifier.classifyTap(
+                            maxPointerCount = maxPointerCount,
+                            movedDistancePx = movedTotal,
+                            durationMs = ev.eventTime - downTimeMs,
+                        )
+                        val buttonCode = when (action) {
+                            TouchTapAction.LEFT_CLICK -> 0
+                            TouchTapAction.RIGHT_CLICK -> 1
+                            TouchTapAction.NONE -> null
+                        }
+                        if (buttonCode != null) {
+                            val down = inputMapper.pointerButton(buttonCode, true)
+                            val up = inputMapper.pointerButton(buttonCode, false)
                             val count = sentHidEvents.addAndGet(2L)
                             hidSendExecutor.execute {
                                 try {
@@ -527,10 +708,14 @@ class MainActivity : AppCompatActivity() {
                             }
                             updateTouchpadLabel(count)
                         }
+                        activePointerId = MotionEvent.INVALID_POINTER_ID
+                        maxPointerCount = 0
                         true
                     }
                     MotionEvent.ACTION_CANCEL -> {
                         v.parent?.requestDisallowInterceptTouchEvent(false)
+                        activePointerId = MotionEvent.INVALID_POINTER_ID
+                        maxPointerCount = 0
                         true
                     }
                     else -> false
@@ -538,7 +723,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         attachTouchpadListener(viewTouchpad)
-        attachTouchpadListener(surfaceStreamVideo)
+        attachTouchpadListener(videoViewportFrame)
 
         fun bindMouseButton(button: Button, code: Int) {
             button.setOnTouchListener { v, ev ->
@@ -584,6 +769,44 @@ class MainActivity : AppCompatActivity() {
         }
         bindMouseButton(btnMouseLeft, 0)
         bindMouseButton(btnMouseRight, 1)
+        bindMouseButton(btnFsMouseLeft, 0)
+        bindMouseButton(btnFsMouseRight, 1)
+
+        btnFullscreen.setOnClickListener { enterFullscreen() }
+        btnExitFullscreen.setOnClickListener { exitFullscreen() }
+        btnRotateFullscreen.setOnClickListener {
+            fullscreenLandscape = !fullscreenLandscape
+            requestedOrientation = if (fullscreenLandscape) {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
+        }
+        btnScaleFullscreen.setOnClickListener {
+            videoScaleMode = if (videoScaleMode == VideoScaleMode.FIT) {
+                VideoScaleMode.FILL
+            } else {
+                VideoScaleMode.FIT
+            }
+            btnScaleFullscreen.text = if (videoScaleMode == VideoScaleMode.FIT) "Fit" else "Fill"
+            updateVideoSurfaceLayout()
+        }
+        btnHideHud.setOnClickListener {
+            hudVisible = false
+            fullscreenHudBar.visibility = View.GONE
+            tvVideoStats.visibility = View.GONE
+            btnShowHud.visibility = View.VISIBLE
+        }
+        btnShowHud.setOnClickListener {
+            hudVisible = true
+            fullscreenHudBar.visibility = View.VISIBLE
+            tvVideoStats.visibility = View.VISIBLE
+            btnShowHud.visibility = View.GONE
+        }
+        btnFsDisconnect.setOnClickListener {
+            exitFullscreen()
+            btnPanicRelease.performClick()
+        }
 
         btnPanicRelease.setOnClickListener {
             tvStream.text = "Sending release-all and closing remote session..."
@@ -893,12 +1116,140 @@ class MainActivity : AppCompatActivity() {
         return if (start >= 0 && end > start) stripped.substring(start, end + 1) else stripped
     }
 
+    private fun updateVideoSurfaceLayout() {
+        val cw = videoViewportFrame.width
+        val ch = videoViewportFrame.height
+        if (cw <= 0 || ch <= 0) return
+        val target = VideoViewportLayout.computeSurfaceSize(
+            containerWidth = cw,
+            containerHeight = ch,
+            videoWidth = videoWidth,
+            videoHeight = videoHeight,
+            scaleMode = videoScaleMode,
+        )
+        if (target.width <= 0 || target.height <= 0) return
+        val currentParams = surfaceStreamVideo.layoutParams as? FrameLayout.LayoutParams
+        val needsUpdate = currentParams == null ||
+            currentParams.width != target.width ||
+            currentParams.height != target.height ||
+            currentParams.gravity != Gravity.CENTER
+        if (!needsUpdate) return
+        val apply = {
+            val lp = (surfaceStreamVideo.layoutParams as? FrameLayout.LayoutParams)
+                ?: FrameLayout.LayoutParams(target.width, target.height, Gravity.CENTER)
+            lp.width = target.width
+            lp.height = target.height
+            lp.gravity = Gravity.CENTER
+            surfaceStreamVideo.layoutParams = lp
+        }
+        if (videoViewportFrame.isInLayout) {
+            surfaceStreamVideo.post(apply)
+        } else {
+            apply()
+        }
+    }
+
+    private fun hideSystemBars() {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+    }
+
+    private fun showSystemBars() {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.show(WindowInsetsCompat.Type.systemBars())
+    }
+
+    private fun enterFullscreen() {
+        if (isFullscreen) return
+        isFullscreen = true
+        fullscreenLandscape = true
+        hudVisible = true
+        backPressedCallback.isEnabled = true
+
+        (videoViewportFrame.parent as? ViewGroup)?.removeView(videoViewportFrame)
+        fullscreenVideoSlot.addView(
+            videoViewportFrame,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        mainScrollView.visibility = View.GONE
+        fullscreenOverlay.visibility = View.VISIBLE
+        fullscreenHudBar.visibility = View.VISIBLE
+        tvVideoStats.visibility = View.VISIBLE
+        btnShowHud.visibility = View.GONE
+
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val params = window.attributes
+            originalCutoutMode = params.layoutInDisplayCutoutMode
+            params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = params
+        }
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        hideSystemBars()
+        videoViewportFrame.post { updateVideoSurfaceLayout() }
+    }
+
+    private fun exitFullscreen() {
+        if (!isFullscreen) return
+        isFullscreen = false
+        hudVisible = true
+        backPressedCallback.isEnabled = false
+
+        (videoViewportFrame.parent as? ViewGroup)?.removeView(videoViewportFrame)
+        inlineVideoSlot.addView(
+            videoViewportFrame,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        fullscreenOverlay.visibility = View.GONE
+        mainScrollView.visibility = View.VISIBLE
+        fullscreenHudBar.visibility = View.VISIBLE
+        tvVideoStats.visibility = View.VISIBLE
+        btnShowHud.visibility = View.GONE
+
+        showSystemBars()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val params = window.attributes
+            params.layoutInDisplayCutoutMode = originalCutoutMode
+            window.attributes = params
+        }
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        if (activeStreamClient == null) {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        videoViewportFrame.post { updateVideoSurfaceLayout() }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && isFullscreen) {
+            hideSystemBars()
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        videoViewportFrame.post { updateVideoSurfaceLayout() }
+        if (isFullscreen) {
+            hideSystemBars()
+        }
+    }
+
     private fun disconnectRemoteSession() {
         feedbackFuture?.cancel(true)
         feedbackFuture = null
-        val decoder = videoDecoder
-        videoDecoder = null
-        decoder?.release()
+        synchronized(decoderLock) {
+            videoDecoder?.release()
+            videoDecoder = null
+            lastKeyframeFrame = null
+            activeVideoMime = MediaFormat.MIMETYPE_VIDEO_AVC
+        }
         val peripherals = activePeripheralClient
         val stream = activeStreamClient
         val sessionId = activeStreamSessionId
@@ -911,6 +1262,11 @@ class MainActivity : AppCompatActivity() {
         hostHidDriver = ""
         sentHidEvents.set(0L)
         decodedVideoFrames.set(0L)
+        runOnUiThread {
+            if (!isFullscreen && !isFinishing && !isDestroyed) {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
         try {
             peripherals?.releaseAll()
         } catch (_: Exception) {

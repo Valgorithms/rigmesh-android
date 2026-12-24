@@ -156,6 +156,66 @@ class HardwareVideoDecoder(
     }
 
     @Synchronized
+    fun primeWithKeyframe(frame: EncodedMediaFrame): Boolean {
+        if (released || codec != null || frame.track != MediaTrack.VIDEO || frame.payload.isEmpty()) {
+            return false
+        }
+
+        val spsPps = AnnexBParser.extractH264SpsPps(frame.payload)
+        if (spsPps != null) {
+            cachedSps = spsPps.first
+            cachedPps = spsPps.second
+        }
+        val isKeyframe = frame.isKeyframe || AnnexBParser.containsH264Keyframe(frame.payload)
+        if (!isKeyframe || cachedSps == null || cachedPps == null) {
+            return false
+        }
+        if (!initCodec(cachedSps!!, cachedPps!!)) {
+            return false
+        }
+        val activeCodec = codec ?: return false
+        awaitingKeyframe = true
+        return try {
+            val inIdx = activeCodec.dequeueInputBuffer(20_000L)
+            if (inIdx < 0) {
+                return false
+            }
+            val inputBuf = activeCodec.getInputBuffer(inIdx) ?: return false
+            inputBuf.clear()
+            if (frame.payload.size > inputBuf.capacity()) {
+                activeCodec.queueInputBuffer(inIdx, 0, 0, frame.ptsUs, 0)
+                return false
+            }
+            inputBuf.put(frame.payload)
+            activeCodec.queueInputBuffer(inIdx, 0, frame.payload.size, frame.ptsUs, MediaCodec.BUFFER_FLAG_KEY_FRAME)
+
+            val deadlineNs = System.nanoTime() + 80_000_000L
+            while (System.nanoTime() < deadlineNs && !released) {
+                val outIdx = activeCodec.dequeueOutputBuffer(bufferInfo, 10_000L)
+                when {
+                    outIdx >= 0 -> {
+                        activeCodec.releaseOutputBuffer(outIdx, true)
+                        return true
+                    }
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val fmt = activeCodec.outputFormat
+                        val w = if (fmt.containsKey(MediaFormat.KEY_WIDTH)) fmt.getInteger(MediaFormat.KEY_WIDTH) else initialWidth
+                        val h = if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) fmt.getInteger(MediaFormat.KEY_HEIGHT) else initialHeight
+                        onFormatChanged?.invoke(w, h)
+                    }
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        // Wait until deadline for the primed keyframe output.
+                    }
+                    else -> break
+                }
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @Synchronized
     fun requestKeyframeWait() {
         awaitingKeyframe = true
     }
