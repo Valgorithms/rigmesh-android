@@ -34,6 +34,8 @@ class TrustStore {
     }
 
     fun get(peerId: String): TrustedPeer? = peers[peerId]
+
+    fun allPeers(): List<TrustedPeer> = peers.values.toList()
 }
 
 class DeviceIdentity(
@@ -53,6 +55,9 @@ class DeviceIdentity(
         signer.update(message, 0, message.size)
         return signer.generateSignature()
     }
+
+    /** Export raw Ed25519 secret seed for app-private encrypted/0600 storage only. Never log. */
+    fun exportSecretSeedBase64(): String = Base64.getEncoder().encodeToString(secretSeed)
 
     companion object {
         private val rng = SecureRandom()

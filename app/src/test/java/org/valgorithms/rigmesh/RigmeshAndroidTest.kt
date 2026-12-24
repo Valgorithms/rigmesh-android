@@ -264,4 +264,154 @@ class RigmeshAndroidTest {
             tmp.delete()
         }
     }
+
+    @Test
+    fun selectPreferredApkAssetFollowsReleasePriorityAndDebugOverride() {
+        val allAssets = org.json.JSONArray()
+            .put(JSONObject().put("name", "rigmesh-android-v0.2.0-debug.apk").put("browser_download_url", "https://example.invalid/debug.apk"))
+            .put(JSONObject().put("name", "rigmesh-android-v0.2.0-release-unsigned.apk").put("browser_download_url", "https://example.invalid/unsigned.apk"))
+            .put(JSONObject().put("name", "rigmesh-android-v0.2.0-release.apk").put("browser_download_url", "https://example.invalid/signed.apk"))
+        assertEquals("rigmesh-android-v0.2.0-release.apk", GitHubApkUpdater.selectPreferredApkAsset(allAssets)?.first)
+        assertEquals("rigmesh-android-v0.2.0-debug.apk", GitHubApkUpdater.selectPreferredApkAsset(allAssets, preferDebug = true)?.first)
+
+        val noSigned = org.json.JSONArray()
+            .put(JSONObject().put("name", "rigmesh-android-v0.2.0-debug.apk").put("browser_download_url", "https://example.invalid/debug.apk"))
+            .put(JSONObject().put("name", "rigmesh-android-v0.2.0-release-unsigned.apk").put("browser_download_url", "https://example.invalid/unsigned.apk"))
+        assertEquals("rigmesh-android-v0.2.0-release-unsigned.apk", GitHubApkUpdater.selectPreferredApkAsset(noSigned)?.first)
+
+        val onlyDebug = org.json.JSONArray()
+            .put(JSONObject().put("name", "rigmesh-android-v0.2.0-debug.apk").put("browser_download_url", "https://example.invalid/debug.apk"))
+        assertEquals("rigmesh-android-v0.2.0-debug.apk", GitHubApkUpdater.selectPreferredApkAsset(onlyDebug)?.first)
+    }
+
+    @Test
+    fun downloadAndVerifyApkMovesAtomicallyAndCleansUpTamperedPartFile() {
+        val destDir = java.nio.file.Files.createTempDirectory("rigmesh-upd-").toFile()
+        try {
+            val payload = "verified-apk-bytes".toByteArray()
+            val goodSha = MessageDigest.getInstance("SHA-256").digest(payload).joinToString("") { "%02x".format(it) }
+            val goodRel = org.valgorithms.rigmesh.updater.ApkReleaseInfo(
+                repository = "Valgorithms/rigmesh-android",
+                tagName = "v0.2.0",
+                version = "0.2.0",
+                apkName = "rigmesh-android-v0.2.0-release.apk",
+                apkUrl = "https://example.invalid/good.apk",
+                sha256 = goodSha,
+                releaseUrl = null,
+            )
+            val verified = GitHubApkUpdater.downloadAndVerifyApk(goodRel, destDir) { _, out ->
+                out.writeBytes(payload)
+            }
+            assertTrue(verified.isFile)
+            assertArrayEquals(payload, verified.readBytes())
+            assertFalse(File(destDir, "rigmesh-android-v0.2.0-release.apk.part").exists())
+
+            val badRel = goodRel.copy(apkName = "rigmesh-android-v0.2.0-bad.apk")
+            try {
+                GitHubApkUpdater.downloadAndVerifyApk(badRel, destDir) { _, out ->
+                    out.writeBytes("corrupted".toByteArray())
+                }
+                fail("Tampered download must throw SecurityException")
+            } catch (_: SecurityException) {
+                assertFalse(File(destDir, "rigmesh-android-v0.2.0-bad.apk.part").exists())
+                assertFalse(File(destDir, "rigmesh-android-v0.2.0-bad.apk").exists())
+            }
+        } finally {
+            destDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun pairingManagerAndPersistentNodeStorePersistAndRejectSpoofedPeerId() {
+        val storeDir = java.nio.file.Files.createTempDirectory("rigmesh-store-").toFile()
+        try {
+            val store = org.valgorithms.rigmesh.security.PersistentNodeStore(storeDir)
+            val id1 = store.loadOrCreateIdentity()
+            val id2 = store.loadOrCreateIdentity()
+            assertEquals(id1.peerId, id2.peerId)
+
+            val peer = DeviceIdentity.generate()
+            val offer = org.valgorithms.rigmesh.security.PairingManager.createPairingOffer(peer, "desktop-rig", setOf("observe", "compute"))
+            val trust = store.loadTrustStore()
+            val imported = org.valgorithms.rigmesh.security.PairingManager.parseAndTrustPeer(offer.toString(), trust)
+            assertEquals(peer.peerId, imported.peerId)
+            store.saveTrustStore(trust)
+
+            val reloaded = store.loadTrustStore()
+            assertEquals("desktop-rig", reloaded.get(peer.peerId)?.label)
+            assertTrue(reloaded.get(peer.peerId)?.scopes?.contains("compute") == true)
+
+            val spoofed = JSONObject(offer.toString()).put("peer_id", "peer_000000000000000000000000")
+            try {
+                org.valgorithms.rigmesh.security.PairingManager.parseAndTrustPeer(spoofed.toString(), reloaded)
+                fail("Spoofed peer_id must be rejected")
+            } catch (_: SecurityException) {
+            }
+        } finally {
+            storeDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun workerServerEnforcesRuntimeGuardrailsAndRunsSyncResourceAdd100Compute() {
+        val serverId = DeviceIdentity.generate()
+        val clientId = DeviceIdentity.generate()
+        val trust = TrustStore().apply {
+            trust(TrustedPeer(clientId.peerId, clientId.publicKey, "paired-client", setOf("observe", "compute")))
+            trust(TrustedPeer(serverId.peerId, serverId.publicKey, "paired-server", setOf("observe", "compute")))
+        }
+
+        var batteryPct = 90
+        var thermal = 0
+        val server = AndroidWorkerServer(
+            identity = serverId,
+            trustStore = trust,
+            inventoryProvider = { JSONObject().put("os_env", "android") },
+            policyProvider = { MobileSharePolicy(minBatteryPercent = 30, allowOnBattery = true, wifiOnly = true, listenerEnabled = true) },
+            snapshotProvider = {
+                HardwareSnapshot(8, "arm64-v8a", 35, true, 4206592, "3.2", true, 8L * 1024 * 1024 * 1024, batteryPct, false, thermal, "simulated")
+            },
+        )
+        val port = server.start("127.0.0.1", 0)
+        try {
+            val client = AndroidPoolClient(clientId, trust)
+            val inputBuf = java.nio.ByteBuffer.allocate(16).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            for (v in listOf(1, 2, 3, 4)) inputBuf.putInt(v)
+
+            val syncReply = client.request(
+                "127.0.0.1",
+                port,
+                "sync_resource",
+                extraHeader = JSONObject().put("handle_id", "buf-0"),
+                payload = inputBuf.array(),
+            )
+            assertTrue(syncReply.header.getBoolean("ok"))
+            assertEquals(1, server.shadowResourceCount())
+
+            val compReply = client.request(
+                "127.0.0.1",
+                port,
+                "compute",
+                extraHeader = JSONObject().put("handle_id", "buf-0").put("mode", "add100_u32le"),
+            )
+            assertTrue(compReply.header.getBoolean("ok"))
+            val outBuf = java.nio.ByteBuffer.wrap(compReply.payload).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            assertEquals(listOf(101, 102, 103, 104), listOf(outBuf.int, outBuf.int, outBuf.int, outBuf.int))
+
+            // Low battery blocks compute
+            batteryPct = 15
+            val lowBat = client.request("127.0.0.1", port, "compute", extraHeader = JSONObject().put("handle_id", "buf-0").put("mode", "add100_u32le"))
+            assertFalse(lowBat.header.getBoolean("ok"))
+            assertEquals("guardrail_blocked", lowBat.header.getString("error"))
+
+            // Moderate thermal blocks sync_resource
+            batteryPct = 90
+            thermal = 2
+            val hot = client.request("127.0.0.1", port, "sync_resource", extraHeader = JSONObject().put("handle_id", "buf-1"), payload = inputBuf.array())
+            assertFalse(hot.header.getBoolean("ok"))
+            assertEquals("guardrail_blocked", hot.header.getString("error"))
+        } finally {
+            server.stop()
+        }
+    }
 }

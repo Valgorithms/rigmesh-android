@@ -1,6 +1,8 @@
 package org.valgorithms.rigmesh.vgpu
 
 import org.json.JSONObject
+import org.valgorithms.rigmesh.hardware.HardwareSnapshot
+import org.valgorithms.rigmesh.policy.MobileSharePolicy
 import org.valgorithms.rigmesh.protocol.Frame
 import org.valgorithms.rigmesh.protocol.FrameCodec
 import org.valgorithms.rigmesh.security.DeviceIdentity
@@ -11,6 +13,9 @@ import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -27,13 +32,20 @@ class AndroidWorkerServer(
             .put("active_backend_key", "peer-android:GPU.0")
     },
     private val codec: FrameCodec = FrameCodec(),
+    private val policyProvider: () -> MobileSharePolicy = {
+        MobileSharePolicy(listenerEnabled = true, allowOnBattery = true, wifiOnly = true)
+    },
+    private val snapshotProvider: () -> HardwareSnapshot = { defaultOkSnapshot },
 ) {
+    private val shadowResources = ConcurrentHashMap<String, ByteArray>()
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
     private val running = AtomicBoolean(false)
 
     val boundPort: Int
         get() = serverSocket?.localPort ?: 0
+
+    fun shadowResourceCount(): Int = shadowResources.size
 
     fun start(bindAddress: String = "127.0.0.1", port: Int = 0): Int {
         check(running.compareAndSet(false, true)) { "Worker server is already running." }
@@ -117,8 +129,67 @@ class AndroidWorkerServer(
             "ping" -> Frame(JSONObject().put("ok", true).put("pong", true))
             "inventory" -> Frame(JSONObject().put("ok", true).put("inventory", inventoryProvider()))
             "pool_status" -> Frame(JSONObject().put("ok", true).put("pool", poolStatusProvider()))
-            "compute" -> Frame(JSONObject().put("ok", true).put("op", "compute").put("bytes", inner.payload.size), inner.payload)
+            "sync_resource" -> {
+                val guard = checkGuardrail()
+                if (guard != null) return guard
+                val handleId = inner.header.optString("handle_id").trim()
+                if (handleId.isEmpty()) {
+                    return Frame(JSONObject().put("ok", false).put("error", "missing handle_id"))
+                }
+                shadowResources[handleId] = inner.payload.copyOf()
+                Frame(
+                    JSONObject()
+                        .put("ok", true)
+                        .put("op", "sync_resource")
+                        .put("handle_id", handleId)
+                        .put("bytes", inner.payload.size)
+                )
+            }
+            "compute" -> {
+                val guard = checkGuardrail()
+                if (guard != null) return guard
+                val handleId = inner.header.optString("handle_id").trim()
+                val inputBytes = if (inner.payload.isNotEmpty() || handleId.isEmpty()) {
+                    inner.payload
+                } else {
+                    shadowResources[handleId]
+                        ?: return Frame(JSONObject().put("ok", false).put("error", "unknown handle_id"))
+                }
+                val mode = inner.header.optString("mode", "echo")
+                val outBytes = if (mode == "add100_u32le") add100U32Le(inputBytes) else inputBytes
+                if (handleId.isNotEmpty() && mode == "add100_u32le") {
+                    shadowResources[handleId] = outBytes.copyOf()
+                }
+                Frame(
+                    JSONObject()
+                        .put("ok", true)
+                        .put("op", "compute")
+                        .put("mode", mode)
+                        .put("bytes", outBytes.size),
+                    outBytes,
+                )
+            }
             else -> Frame(JSONObject().put("ok", false).put("error", "unknown op: $op"))
+        }
+    }
+
+    private fun checkGuardrail(): Frame? {
+        val snap = snapshotProvider()
+        val verdict = policyProvider().evaluateSharing(
+            batteryPercent = snap.batteryPercent,
+            isCharging = snap.isCharging,
+            thermalStatus = snap.thermalStatus,
+            onWifi = true,
+        )
+        return if (verdict.allowed) {
+            null
+        } else {
+            Frame(
+                JSONObject()
+                    .put("ok", false)
+                    .put("error", "guardrail_blocked")
+                    .put("reason", verdict.reason)
+            )
         }
     }
 
@@ -130,6 +201,34 @@ class AndroidWorkerServer(
         }
         serverSocket = null
         acceptThread = null
+    }
+
+    companion object {
+        val defaultOkSnapshot = HardwareSnapshot(
+            cpuCores = 1,
+            abi = "unknown",
+            apiLevel = 35,
+            hasVulkan = false,
+            vulkanVersion = null,
+            glesVersion = null,
+            hasNnapi = false,
+            totalRamBytes = null,
+            batteryPercent = 100,
+            isCharging = true,
+            thermalStatus = 0,
+            provenance = "simulated",
+        )
+
+        fun add100U32Le(input: ByteArray): ByteArray {
+            require(input.size % 4 == 0) { "add100_u32le expects input length divisible by 4." }
+            val out = ByteArray(input.size)
+            val srcBuf = ByteBuffer.wrap(input).order(ByteOrder.LITTLE_ENDIAN)
+            val dstBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+            while (srcBuf.hasRemaining()) {
+                dstBuf.putInt(srcBuf.int + 100)
+            }
+            return out
+        }
     }
 }
 
