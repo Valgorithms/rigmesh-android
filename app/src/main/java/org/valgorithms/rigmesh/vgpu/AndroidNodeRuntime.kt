@@ -40,6 +40,7 @@ class AndroidWorkerServer(
     },
     private val snapshotProvider: () -> HardwareSnapshot = { defaultOkSnapshot },
     private val trustStoreProvider: () -> TrustStore = { trustStore },
+    private val updateTriggerHandler: (() -> JSONObject)? = null,
 ) {
     private val shadowResources = ConcurrentHashMap<String, ByteArray>()
     private var serverSocket: ServerSocket? = null
@@ -134,6 +135,11 @@ class AndroidWorkerServer(
             "inventory" -> Frame(JSONObject().put("ok", true).put("inventory", inventoryProvider()))
             "capabilities" -> Frame(JSONObject().put("ok", true).put("profile", buildCapabilityProfile()))
             "pool_status" -> Frame(JSONObject().put("ok", true).put("pool", poolStatusProvider()))
+            "trigger_update" -> {
+                val res = updateTriggerHandler?.invoke()
+                    ?: JSONObject().put("ok", true).put("action", "unsupported")
+                Frame(res)
+            }
             "run" -> {
                 val guard = checkGuardrail()
                 if (guard != null) return guard

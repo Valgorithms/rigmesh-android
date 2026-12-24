@@ -14,6 +14,7 @@ class PersistentNodeStore(private val baseDir: File) {
     private val identityFile = File(baseDir, "identity.json")
     private val trustFile = File(baseDir, "trust_store.json")
     private val endpointsFile = File(baseDir, "endpoints.json")
+    private val updaterPrefsFile = File(baseDir, "updater_prefs.json")
 
     fun loadOrCreateIdentity(): DeviceIdentity {
         if (identityFile.isFile) {
@@ -157,6 +158,61 @@ class PersistentNodeStore(private val baseDir: File) {
             JSONObject(endpointsFile.readText(StandardCharsets.UTF_8))
         } catch (_: Exception) {
             JSONObject().put("schema", "rigmesh.endpoints.v1").put("endpoints", JSONObject())
+        }
+    }
+
+    fun loadAutoUpdateEnabled(): Boolean {
+        if (!updaterPrefsFile.isFile) {
+            return true
+        }
+        return try {
+            val obj = JSONObject(updaterPrefsFile.readText(StandardCharsets.UTF_8))
+            obj.optBoolean("auto_update_enabled", true)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    fun saveAutoUpdateEnabled(enabled: Boolean) {
+        ensurePrivateDir()
+        val root = loadUpdaterPrefsRoot()
+        root.put("schema", "rigmesh.updater_prefs.v1")
+        root.put("auto_update_enabled", enabled)
+        writePrivateText(updaterPrefsFile, root.toString(2))
+    }
+
+    fun loadLastUpdateEtag(): String? {
+        if (!updaterPrefsFile.isFile) {
+            return null
+        }
+        return try {
+            val obj = JSONObject(updaterPrefsFile.readText(StandardCharsets.UTF_8))
+            obj.optString("last_etag", "").trim().takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun saveLastUpdateEtag(etag: String?) {
+        ensurePrivateDir()
+        val root = loadUpdaterPrefsRoot()
+        root.put("schema", "rigmesh.updater_prefs.v1")
+        if (etag.isNullOrBlank()) {
+            root.remove("last_etag")
+        } else {
+            root.put("last_etag", etag.trim())
+        }
+        writePrivateText(updaterPrefsFile, root.toString(2))
+    }
+
+    private fun loadUpdaterPrefsRoot(): JSONObject {
+        if (!updaterPrefsFile.isFile) {
+            return JSONObject().put("schema", "rigmesh.updater_prefs.v1").put("auto_update_enabled", true)
+        }
+        return try {
+            JSONObject(updaterPrefsFile.readText(StandardCharsets.UTF_8))
+        } catch (_: Exception) {
+            JSONObject().put("schema", "rigmesh.updater_prefs.v1").put("auto_update_enabled", true)
         }
     }
 

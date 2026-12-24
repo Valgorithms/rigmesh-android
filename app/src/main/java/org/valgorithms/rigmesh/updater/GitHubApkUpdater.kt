@@ -26,7 +26,31 @@ data class ApkUpdateCheck(
     val updateAvailable: Boolean,
     val release: ApkReleaseInfo?,
     val message: String,
+    val etag: String? = null,
+    val notModified: Boolean = false,
 )
+
+/**
+ * Pure JVM helper coordinating automatic background/foreground APK update polling and deferral.
+ */
+object AutoUpdateCoordinator {
+    fun shouldPollNow(nowMs: Long, lastCheckMs: Long, minIntervalMs: Long): Boolean {
+        if (lastCheckMs <= 0L) return true
+        return (nowMs - lastCheckMs) >= minIntervalMs.coerceAtLeast(0L)
+    }
+
+    fun shouldLaunchInstallerNow(
+        autoUpdateEnabled: Boolean,
+        isStreaming: Boolean,
+        isFullscreen: Boolean,
+        tagName: String,
+        lastLaunchedTag: String?,
+    ): Boolean {
+        if (!autoUpdateEnabled || tagName.isBlank()) return false
+        if (isStreaming || isFullscreen) return false
+        return tagName != lastLaunchedTag
+    }
+}
 
 object GitHubApkUpdater {
     const val DEFAULT_REPO = "Valgorithms/rigmesh-android"
@@ -83,20 +107,79 @@ object GitHubApkUpdater {
         return MessageDigest.isEqual(expected.toByteArray(), actual.toByteArray())
     }
 
-    fun checkLatest(currentVersion: String, repository: String = DEFAULT_REPO): ApkUpdateCheck {
+    fun isInstallableSignedRelease(check: ApkUpdateCheck): ApkReleaseInfo? {
+        if (!check.updateAvailable) return null
+        val rel = check.release ?: return null
+        val name = rel.apkName?.trim().orEmpty()
+        val url = rel.apkUrl?.trim().orEmpty()
+        val sha = rel.sha256?.trim().orEmpty()
+        if (name.isEmpty() || url.isEmpty() || sha.isEmpty()) return null
+        if (name.contains("-unsigned", ignoreCase = true)) return null
+        return rel
+    }
+
+    fun cachedVerifiedApk(destDir: File, release: ApkReleaseInfo): File? {
+        val apkName = release.apkName?.trim().orEmpty()
+        val expectedSha = release.sha256?.trim().orEmpty()
+        if (apkName.isEmpty() || expectedSha.isEmpty()) return null
+        if (File(apkName).name != apkName || apkName == "." || apkName == "..") return null
+        val candidate = File(destDir, apkName)
+        if (!candidate.isFile) return null
+        return if (verifyFileSha256(candidate, expectedSha)) {
+            candidate
+        } else {
+            candidate.delete()
+            null
+        }
+    }
+
+    fun cleanupOldApks(destDir: File, keepFileName: String?) {
+        if (!destDir.isDirectory) return
+        val files = destDir.listFiles() ?: return
+        for (file in files) {
+            if (!file.isFile) continue
+            val name = file.name
+            if (keepFileName != null && name == keepFileName) continue
+            if (name.endsWith(".apk", ignoreCase = true) || name.endsWith(".part", ignoreCase = true)) {
+                file.delete()
+            }
+        }
+    }
+
+    fun checkLatest(
+        currentVersion: String,
+        repository: String = DEFAULT_REPO,
+        lastEtag: String? = null,
+    ): ApkUpdateCheck {
         val conn = (URL("https://api.github.com/repos/$repository/releases/latest").openConnection() as HttpURLConnection)
         conn.requestMethod = "GET"
         conn.connectTimeout = 10_000
         conn.readTimeout = 10_000
         conn.setRequestProperty("User-Agent", "rigmesh-android-updater")
         conn.setRequestProperty("Accept", "application/vnd.github+json")
-        if (conn.responseCode == 404) {
+        if (!lastEtag.isNullOrBlank()) {
+            conn.setRequestProperty("If-None-Match", lastEtag.trim())
+        }
+        val code = conn.responseCode
+        if (code == 304) {
+            return ApkUpdateCheck(
+                currentVersion = normalizeVersion(currentVersion),
+                latestVersion = null,
+                updateAvailable = false,
+                release = null,
+                message = "Up to date (unchanged on GitHub).",
+                etag = lastEtag,
+                notModified = true,
+            )
+        }
+        if (code == 404) {
             return ApkUpdateCheck(currentVersion, null, false, null, "No GitHub Release published yet.")
         }
-        if (conn.responseCode >= 400) {
-            return ApkUpdateCheck(currentVersion, null, false, null, "Update check failed (HTTP ${conn.responseCode}).")
+        if (code >= 400) {
+            return ApkUpdateCheck(currentVersion, null, false, null, "Update check failed (HTTP $code).")
         }
 
+        val responseEtag = conn.getHeaderField("ETag")?.trim()?.takeIf { it.isNotEmpty() }
         val json = JSONObject(conn.inputStream.bufferedReader().readText())
         val tag = json.getString("tag_name")
         val latest = normalizeVersion(tag)
@@ -142,6 +225,8 @@ object GitHubApkUpdater {
             updateAvailable = newer,
             release = release,
             message = if (newer) "Update $tag available." else "Already on latest version ($latest).",
+            etag = responseEtag,
+            notModified = false,
         )
     }
 
