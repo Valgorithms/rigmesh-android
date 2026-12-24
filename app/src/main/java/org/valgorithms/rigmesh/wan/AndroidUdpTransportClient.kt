@@ -38,7 +38,16 @@ class AndroidUdpTransportClient(
     private val codec: FrameCodec = FrameCodec(),
     private val timeoutMs: Int = 3000,
 ) : Closeable {
-    private val socket = DatagramSocket()
+    private val socket = DatagramSocket().apply {
+        try {
+            receiveBufferSize = 4 * 1024 * 1024
+        } catch (_: Exception) {
+        }
+        try {
+            sendBufferSize = 4 * 1024 * 1024
+        } catch (_: Exception) {
+        }
+    }
     private val targetAddress: InetAddress = InetAddress.getByName(host)
     private val rng = SecureRandom()
     private val nextReqId = AtomicInteger(1)
@@ -62,17 +71,28 @@ class AndroidUdpTransportClient(
         if (!bgRunning.compareAndSet(false, true)) return
         val thread = Thread({
             val recvBuf = ByteArray(65535)
+            val pkt = DatagramPacket(recvBuf, recvBuf.size)
+            try {
+                socket.soTimeout = 500
+            } catch (_: Exception) {
+            }
             while (bgRunning.get() && !socket.isClosed) {
                 val activeSession = session ?: break
                 val token = sessionToken ?: break
                 try {
-                    socket.soTimeout = 500
-                    val pkt = DatagramPacket(recvBuf, recvBuf.size)
+                    pkt.setLength(recvBuf.size)
                     socket.receive(pkt)
                     if (pkt.length <= 17) continue
                     val type = pkt.data[0].toInt() and 0xFF
-                    val pktToken = pkt.data.copyOfRange(1, 17)
-                    if (!pktToken.contentEquals(token)) continue
+                    if (type != PKT_DATAGRAM && type != PKT_RPC) continue
+                    var tokenMatch = true
+                    for (i in 0 until 16) {
+                        if (pkt.data[1 + i] != token[i]) {
+                            tokenMatch = false
+                            break
+                        }
+                    }
+                    if (!tokenMatch) continue
                     val plaintext = try {
                         activeSession.decrypt(pkt.data.copyOfRange(17, pkt.length))
                     } catch (_: Exception) {
@@ -80,7 +100,7 @@ class AndroidUdpTransportClient(
                     }
                     if (type == PKT_DATAGRAM) {
                         datagramListener?.invoke(plaintext)
-                    } else if (type == PKT_RPC) {
+                    } else {
                         val decoded = try {
                             codec.decodeSingle(plaintext)
                         } catch (_: Exception) {
@@ -306,7 +326,12 @@ class AndroidUdpLoopbackServer(
     private val codec: FrameCodec = FrameCodec(),
     private val trustStoreProvider: () -> TrustStore = { trustStore },
 ) : Closeable {
-    private data class SessionEntry(val session: SecureSession, var peerAddr: InetAddress, var peerPort: Int)
+    private data class SessionEntry(
+        val session: SecureSession,
+        val tokenBytes: ByteArray,
+        var peerAddr: InetAddress,
+        var peerPort: Int,
+    )
 
     private val sessions = ConcurrentHashMap<String, SessionEntry>()
     private val sendLock = Any()
@@ -321,6 +346,14 @@ class AndroidUdpLoopbackServer(
     fun start(bindAddress: String = "127.0.0.1", port: Int = 0): Int {
         check(running.compareAndSet(false, true)) { "UDP server already running." }
         val sock = DatagramSocket(port, InetAddress.getByName(bindAddress))
+        try {
+            sock.receiveBufferSize = 4 * 1024 * 1024
+        } catch (_: Exception) {
+        }
+        try {
+            sock.sendBufferSize = 4 * 1024 * 1024
+        } catch (_: Exception) {
+        }
         socket = sock
         val worker = Thread({
             val buf = ByteArray(65535)
@@ -355,38 +388,58 @@ class AndroidUdpLoopbackServer(
 
     fun sendDatagramToFirstPeer(payload: ByteArray): Boolean {
         val sock = socket ?: return false
-        val first = sessions.entries.firstOrNull() ?: return false
+        val entry = sessions.values.firstOrNull() ?: return false
         val trust = trustStoreProvider()
-        val peer = trust.get(first.value.session.remotePeerId)
+        val peer = trust.get(entry.session.remotePeerId)
         if (peer == null || peer.revoked) return false
-        val token = hexToBytes(first.key)
-        val entry = first.value
-        val out = byteArrayOf(AndroidUdpTransportClient.PKT_DATAGRAM.toByte()) + token + entry.session.encrypt(payload)
+        val encrypted = entry.session.encrypt(payload)
+        val out = ByteArray(17 + encrypted.size)
+        out[0] = AndroidUdpTransportClient.PKT_DATAGRAM.toByte()
+        System.arraycopy(entry.tokenBytes, 0, out, 1, 16)
+        System.arraycopy(encrypted, 0, out, 17, encrypted.size)
         synchronized(sendLock) {
             sock.send(DatagramPacket(out, out.size, entry.peerAddr, entry.peerPort))
         }
         return true
     }
 
-    fun sendDatagramToPeer(peerId: String, payload: ByteArray): Boolean {
-        val sock = socket ?: return false
+    fun sendDatagramToPeer(peerId: String, payload: ByteArray): Boolean =
+        sendDatagramsToPeer(peerId, listOf(payload)) > 0
+
+    fun sendDatagramsToPeer(peerId: String, payloads: List<ByteArray>): Int {
+        if (payloads.isEmpty()) return 0
+        val sock = socket ?: return 0
         val trust = trustStoreProvider()
         val peer = trust.get(peerId)
-        if (peer == null || peer.revoked) return false
-        var sent = false
-        for ((tokenHex, entry) in sessions.entries) {
-            if (entry.session.remotePeerId != peerId) continue
-            val token = hexToBytes(tokenHex)
-            val out = byteArrayOf(AndroidUdpTransportClient.PKT_DATAGRAM.toByte()) + token + entry.session.encrypt(payload)
-            try {
-                synchronized(sendLock) {
-                    sock.send(DatagramPacket(out, out.size, entry.peerAddr, entry.peerPort))
+        if (peer == null || peer.revoked) return 0
+        val targets = sessions.values.filter { it.session.remotePeerId == peerId }
+        if (targets.isEmpty()) return 0
+        var sentCount = 0
+        for (entry in targets) {
+            val addr = entry.peerAddr
+            val port = entry.peerPort
+            val token = entry.tokenBytes
+            val encryptedList = ArrayList<ByteArray>(payloads.size)
+            for (payload in payloads) {
+                val enc = entry.session.encrypt(payload)
+                val out = ByteArray(17 + enc.size)
+                out[0] = AndroidUdpTransportClient.PKT_DATAGRAM.toByte()
+                System.arraycopy(token, 0, out, 1, 16)
+                System.arraycopy(enc, 0, out, 17, enc.size)
+                encryptedList.add(out)
+            }
+            synchronized(sendLock) {
+                for (out in encryptedList) {
+                    try {
+                        sock.send(DatagramPacket(out, out.size, addr, port))
+                        sentCount++
+                    } catch (_: Exception) {
+                        break
+                    }
                 }
-                sent = true
-            } catch (_: Exception) {
             }
         }
-        return sent
+        return sentCount
     }
 
     private fun handlePacket(sock: DatagramSocket, data: ByteArray, peerAddr: InetAddress, peerPort: Int) {
@@ -422,7 +475,7 @@ class AndroidUdpLoopbackServer(
                 val hs = SessionHandshake(identity, trustStoreProvider(), isServer = true)
                 val session = hs.complete(clientHello, allowOutOfOrderWindow = true)
                 val token = ByteArray(16).also { rng.nextBytes(it) }
-                sessions[bytesToHex(token)] = SessionEntry(session, peerAddr, peerPort)
+                sessions[bytesToHex(token)] = SessionEntry(session, token, peerAddr, peerPort)
                 JSONObject()
                     .put("server_hello", hs.createHello())
                     .put("session_token", Base64.getEncoder().encodeToString(token))
@@ -441,10 +494,11 @@ class AndroidUdpLoopbackServer(
             return
         }
         val token = body.copyOfRange(0, 16)
-        val entry = sessions[bytesToHex(token)] ?: return
+        val tokenKey = bytesToHex(token)
+        val entry = sessions[tokenKey] ?: return
         val trusted = trustStoreProvider().get(entry.session.remotePeerId)
         if (trusted == null || trusted.revoked) {
-            sessions.remove(bytesToHex(token))
+            sessions.remove(tokenKey)
             return
         }
         val ciphertext = body.copyOfRange(16, body.size)
@@ -468,7 +522,11 @@ class AndroidUdpLoopbackServer(
             replyHeader.put("req_id", req.header.getInt("req_id"))
         }
         val outWire = codec.encode(Frame(replyHeader, reply.payload))
-        val outPkt = byteArrayOf(AndroidUdpTransportClient.PKT_RPC.toByte()) + token + entry.session.encrypt(outWire)
+        val outEnc = entry.session.encrypt(outWire)
+        val outPkt = ByteArray(17 + outEnc.size)
+        outPkt[0] = AndroidUdpTransportClient.PKT_RPC.toByte()
+        System.arraycopy(entry.tokenBytes, 0, outPkt, 1, 16)
+        System.arraycopy(outEnc, 0, outPkt, 17, outEnc.size)
         synchronized(sendLock) {
             sock.send(DatagramPacket(outPkt, outPkt.size, peerAddr, peerPort))
         }
@@ -483,12 +541,4 @@ class AndroidUdpLoopbackServer(
     }
 
     private fun bytesToHex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
-
-    private fun hexToBytes(hex: String): ByteArray {
-        val out = ByteArray(hex.length / 2)
-        for (i in out.indices) {
-            out[i] = hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
-        }
-        return out
-    }
 }

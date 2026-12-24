@@ -65,8 +65,66 @@ object AnnexBParser {
         return if (sps != null && pps != null) sps to pps else null
     }
 
-    fun containsH264Keyframe(data: ByteArray): Boolean =
-        splitNalUnits(data).any { h264NalType(it) == 5 }
+    fun containsH264Keyframe(data: ByteArray): Boolean = scanH264Header(data).hasKeyframe
+
+    data class H264HeaderScan(val hasKeyframe: Boolean, val sps: ByteArray?, val pps: ByteArray?)
+
+    /**
+     * Single-pass Annex-B scan that avoids allocating NAL copies for P/B slices.
+     */
+    fun scanH264Header(data: ByteArray): H264HeaderScan {
+        var hasKey = false
+        var sps: ByteArray? = null
+        var pps: ByteArray? = null
+        val size = data.size
+        var i = 0
+        var prevNalStart = -1
+        var prevNalType = -1
+
+        fun finalizeNal(nalEnd: Int) {
+            if (prevNalStart < 0 || nalEnd <= prevNalStart) return
+            if (prevNalType == 7 || prevNalType == 8) {
+                val len = nalEnd - prevNalStart
+                val out = ByteArray(4 + len)
+                out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 1
+                System.arraycopy(data, prevNalStart, out, 4, len)
+                if (prevNalType == 7) sps = out else pps = out
+            }
+        }
+
+        while (i <= size - 3) {
+            val codeLen = if (i <= size - 4 &&
+                data[i] == 0.toByte() &&
+                data[i + 1] == 0.toByte() &&
+                data[i + 2] == 0.toByte() &&
+                data[i + 3] == 1.toByte()
+            ) {
+                4
+            } else if (data[i] == 0.toByte() && data[i + 1] == 0.toByte() && data[i + 2] == 1.toByte()) {
+                3
+            } else {
+                0
+            }
+            if (codeLen > 0) {
+                finalizeNal(i)
+                val nalPos = i + codeLen
+                if (nalPos < size) {
+                    val nalType = data[nalPos].toInt() and 0x1F
+                    if (nalType == 5) hasKey = true
+                    prevNalStart = nalPos
+                    prevNalType = nalType
+                } else {
+                    prevNalStart = -1
+                    prevNalType = -1
+                }
+                i += codeLen
+            } else {
+                i += 1
+            }
+        }
+        finalizeNal(size)
+        return H264HeaderScan(hasKey, sps, pps)
+    }
 }
 
 /**
@@ -92,12 +150,17 @@ class HardwareVideoDecoder(
             return false
         }
 
-        val spsPps = AnnexBParser.extractH264SpsPps(frame.payload)
-        if (spsPps != null) {
-            cachedSps = spsPps.first
-            cachedPps = spsPps.second
+        val isKeyframe: Boolean
+        if (codec == null || awaitingKeyframe || frame.isKeyframe) {
+            val scan = AnnexBParser.scanH264Header(frame.payload)
+            if (scan.sps != null && scan.pps != null) {
+                cachedSps = scan.sps
+                cachedPps = scan.pps
+            }
+            isKeyframe = frame.isKeyframe || scan.hasKeyframe
+        } else {
+            isKeyframe = false
         }
-        val isKeyframe = frame.isKeyframe || AnnexBParser.containsH264Keyframe(frame.payload)
 
         if (codec == null) {
             if (!isKeyframe || cachedSps == null || cachedPps == null) {
@@ -161,12 +224,12 @@ class HardwareVideoDecoder(
             return false
         }
 
-        val spsPps = AnnexBParser.extractH264SpsPps(frame.payload)
-        if (spsPps != null) {
-            cachedSps = spsPps.first
-            cachedPps = spsPps.second
+        val scan = AnnexBParser.scanH264Header(frame.payload)
+        if (scan.sps != null && scan.pps != null) {
+            cachedSps = scan.sps
+            cachedPps = scan.pps
         }
-        val isKeyframe = frame.isKeyframe || AnnexBParser.containsH264Keyframe(frame.payload)
+        val isKeyframe = frame.isKeyframe || scan.hasKeyframe
         if (!isKeyframe || cachedSps == null || cachedPps == null) {
             return false
         }

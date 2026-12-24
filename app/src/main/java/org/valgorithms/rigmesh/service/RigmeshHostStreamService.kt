@@ -109,7 +109,7 @@ class RigmeshHostStreamService : Service() {
             lateinit var controller: AndroidHostSessionController
             controller = AndroidHostSessionController(
                 localPeerId = identity.peerId,
-                trustStoreProvider = { store.loadTrustStore() },
+                trustStoreProvider = { store.loadTrustStoreCached() },
                 videoWidthProvider = { captureSize.width },
                 videoHeightProvider = { captureSize.height },
                 videoFpsProvider = { 30 },
@@ -133,7 +133,7 @@ class RigmeshHostStreamService : Service() {
                 handler = { frame, peerId -> controller.handleFrame(frame, peerId) },
                 datagramHandler = { bytes, peerId -> controller.handleDatagram(bytes, peerId) },
                 enableStunResponder = true,
-                trustStoreProvider = { store.loadTrustStore() },
+                trustStoreProvider = { store.loadTrustStoreCached() },
             )
             val boundPort = server.start(bindAddress = "0.0.0.0", port = HOST_UDP_PORT)
             udpServer = server
@@ -149,8 +149,8 @@ class RigmeshHostStreamService : Service() {
                 bitrateKbps = 2500,
                 onEncodedFrame = { frame ->
                     val srv = udpServer ?: return@AndroidScreenEncoder
-                    controller.broadcastVideoFrame(frame) { peerId, datagram ->
-                        srv.sendDatagramToPeer(peerId, datagram)
+                    controller.broadcastVideoFrameBatch(frame) { peerId, frags ->
+                        srv.sendDatagramsToPeer(peerId, frags)
                     }
                 },
             )

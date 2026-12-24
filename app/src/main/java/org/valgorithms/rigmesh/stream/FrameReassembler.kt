@@ -1,7 +1,5 @@
 package org.valgorithms.rigmesh.stream
 
-import java.io.ByteArrayOutputStream
-
 /**
  * Bounded out-of-order MTU fragment reassembler with dropped-frame and IDR recovery signaling.
  * Port of PHP Valgorithms\Rigmesh\Stream\Packet\FrameReassembler.
@@ -13,10 +11,12 @@ class FrameReassembler(private val maxBufferedFrames: Int = 8) {
         val ptsUs: Long,
         val isKeyframe: Boolean,
         val fragCount: Int,
-        val frags: MutableMap<Int, ByteArray> = HashMap(),
+        val frags: Array<ByteArray?> = arrayOfNulls(fragCount),
+        var receivedCount: Int = 0,
+        var totalBytes: Int = 0,
     )
 
-    private val buffers = LinkedHashMap<String, BufferEntry>()
+    private val buffers = LinkedHashMap<Long, BufferEntry>()
     private var droppedVideoFramesCount: Long = 0L
     private var lastCompletedVideoFrameId: Long = 0L
     private var idrRecoveryNeeded: Boolean = false
@@ -27,7 +27,7 @@ class FrameReassembler(private val maxBufferedFrames: Int = 8) {
         audioCodec: String = "opus",
     ): EncodedMediaFrame? {
         val part = MediaPacketCodec.decode(packet)
-        val key = "${part.track.wireValue}:${part.frameId}"
+        val key = (part.frameId shl 2) or part.track.byteCode.toLong()
 
         var entry = buffers[key]
         if (entry == null) {
@@ -45,18 +45,34 @@ class FrameReassembler(private val maxBufferedFrames: Int = 8) {
             evictIfNeeded(part.track, part.frameId)
         }
 
-        entry.frags[part.fragIndex] = part.payload
-        if (entry.frags.size < entry.fragCount) {
+        if (part.fragIndex < entry.frags.size) {
+            val prev = entry.frags[part.fragIndex]
+            entry.frags[part.fragIndex] = part.payload
+            if (prev == null) {
+                entry.receivedCount++
+                entry.totalBytes += part.payload.size
+            } else {
+                entry.totalBytes += (part.payload.size - prev.size)
+            }
+        }
+        if (entry.receivedCount < entry.fragCount) {
             return null
         }
 
         buffers.remove(key)
-        val out = ByteArrayOutputStream()
-        for (i in 0 until entry.fragCount) {
-            val chunk = entry.frags[i]
-            if (chunk != null) {
-                out.write(chunk)
+        val assembled = if (entry.fragCount == 1) {
+            entry.frags[0] ?: ByteArray(0)
+        } else {
+            val out = ByteArray(entry.totalBytes)
+            var offset = 0
+            for (i in 0 until entry.fragCount) {
+                val chunk = entry.frags[i]
+                if (chunk != null) {
+                    System.arraycopy(chunk, 0, out, offset, chunk.size)
+                    offset += chunk.size
+                }
             }
+            out
         }
 
         if (entry.track == MediaTrack.VIDEO) {
@@ -79,7 +95,7 @@ class FrameReassembler(private val maxBufferedFrames: Int = 8) {
             ptsUs = entry.ptsUs,
             isKeyframe = entry.isKeyframe,
             codec = if (entry.track == MediaTrack.VIDEO) videoCodec else audioCodec,
-            payload = out.toByteArray(),
+            payload = assembled,
         )
     }
 

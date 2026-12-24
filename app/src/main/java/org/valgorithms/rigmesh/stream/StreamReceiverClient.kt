@@ -36,10 +36,14 @@ class StreamReceiverClient(
     private var videoCodec: String = "h265"
     private var audioCodec: String = "opus"
     private var frameListener: ((EncodedMediaFrame) -> Unit)? = null
+    @Volatile var onIdrNeeded: (() -> Unit)? = null
 
     init {
         udpClient?.onDatagram { datagram ->
             val assembled = ingestDatagram(datagram)
+            if (reassembler.needsIdrRecovery()) {
+                onIdrNeeded?.invoke()
+            }
             if (assembled != null) {
                 frameListener?.invoke(assembled)
             }
@@ -59,10 +63,21 @@ class StreamReceiverClient(
         return frame
     }
 
-    fun openSession(applicationId: String, profileJson: JSONObject? = null): JSONObject {
+    fun openSession(
+        applicationId: String,
+        profileJson: JSONObject? = null,
+        preferSkipCrc: Boolean = (udpClient != null),
+        maxFragmentPayload: Int? = null,
+    ): JSONObject {
         val header = JSONObject().put("application_id", applicationId)
         if (profileJson != null) {
             header.put("profile", profileJson)
+        }
+        if (preferSkipCrc) {
+            header.put("rmms_skip_crc", true)
+        }
+        if (maxFragmentPayload != null) {
+            header.put("max_fragment_payload", maxFragmentPayload.coerceIn(512, 1400))
         }
         val reply = sendRpc("stream_open", header)
         if (reply.header.has("error") || !reply.header.optBoolean("ok", true)) {

@@ -77,6 +77,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.hypot
 
@@ -108,6 +109,10 @@ class MainActivity : AppCompatActivity() {
     private var feedbackFuture: ScheduledFuture<*>? = null
     private val sentHidEvents = AtomicLong(0L)
     private val decodedVideoFrames = AtomicLong(0L)
+    private val lastInstantIdrNs = AtomicLong(0L)
+    private val pendingTouchDx = AtomicInteger(0)
+    private val pendingTouchDy = AtomicInteger(0)
+    private val touchFlushQueued = AtomicBoolean(false)
     private val hidSendExecutor = Executors.newSingleThreadExecutor()
     private val feedbackExecutor = Executors.newSingleThreadScheduledExecutor()
     private val inputMapper = TouchGamepadMapper()
@@ -502,13 +507,19 @@ class MainActivity : AppCompatActivity() {
                     udp.connect()
                     val stream = StreamReceiverClient(udpClient = udp)
                     val peripherals = PeripheralRemoteClient(udpClient = udp)
+                    val isLan = isPrivateLanHost(host)
                     val requestedProfile = JSONObject()
                         .put("width", 1280)
                         .put("height", 720)
-                        .put("fps", 30)
-                        .put("bitrate_kbps", 4000)
+                        .put("fps", if (isLan) 60 else 30)
+                        .put("bitrate_kbps", if (isLan) 8000 else 4000)
                         .put("video_codec", "h264")
-                    val session = stream.openSession("desktop", requestedProfile)
+                    val session = stream.openSession(
+                        applicationId = "desktop",
+                        profileJson = requestedProfile,
+                        preferSkipCrc = true,
+                        maxFragmentPayload = if (isLan) 1400 else 1170,
+                    )
                     val sessionId = session.optString("session_id", "")
                     val sessProfile = session.optJSONObject("profile")
                     val width = sessProfile?.optInt("width", 1280) ?: 1280
@@ -525,6 +536,10 @@ class MainActivity : AppCompatActivity() {
 
                     sentHidEvents.set(0L)
                     decodedVideoFrames.set(0L)
+                    lastInstantIdrNs.set(0L)
+                    pendingTouchDx.set(0)
+                    pendingTouchDy.set(0)
+                    touchFlushQueued.set(false)
                     hostHidLive = isLive
                     hostHidDriver = driver
                     videoWidth = width
@@ -537,11 +552,30 @@ class MainActivity : AppCompatActivity() {
                     activeStreamSessionId = sessionId.takeIf { it.isNotEmpty() }
 
                     attachVideoDecoderIfReady(activeSurface, width, height, mime)
+                    if (sessionId.isNotEmpty()) {
+                        stream.onIdrNeeded = {
+                            val nowNs = System.nanoTime()
+                            val prevNs = lastInstantIdrNs.get()
+                            if ((prevNs == 0L || nowNs - prevNs >= 350_000_000L) &&
+                                lastInstantIdrNs.compareAndSet(prevNs, nowNs)
+                            ) {
+                                feedbackExecutor.execute {
+                                    val activeStream = activeStreamClient ?: return@execute
+                                    val activeSid = activeStreamSessionId ?: return@execute
+                                    try {
+                                        activeStream.reassembler.consumeIdrRecoveryFlag()
+                                        activeStream.requestIdr(activeSid)
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                            }
+                        }
+                    }
                     var fpsWindowStartMs = System.currentTimeMillis()
                     var fpsWindowFrames = 0
                     stream.onFrame { frame ->
                         if (frame.track != MediaTrack.VIDEO) return@onFrame
-                        if (frame.isKeyframe || AnnexBParser.containsH264Keyframe(frame.payload)) {
+                        if (frame.isKeyframe) {
                             lastKeyframeFrame = frame
                         }
                         val dec = synchronized(decoderLock) { videoDecoder }
@@ -690,16 +724,29 @@ class MainActivity : AppCompatActivity() {
                             remX -= dx
                             remY -= dy
                             if (dx != 0 || dy != 0) {
-                                val hid = inputMapper.pointerMoveRel(dx, dy)
-                                val count = sentHidEvents.incrementAndGet()
-                                hidSendExecutor.execute {
-                                    try {
-                                        peripherals.sendEvent(hid, preferDatagram = true)
-                                    } catch (_: Exception) {
+                                pendingTouchDx.addAndGet(dx)
+                                pendingTouchDy.addAndGet(dy)
+                                if (touchFlushQueued.compareAndSet(false, true)) {
+                                    hidSendExecutor.execute {
+                                        while (true) {
+                                            val fx = pendingTouchDx.getAndSet(0)
+                                            val fy = pendingTouchDy.getAndSet(0)
+                                            if (fx != 0 || fy != 0) {
+                                                val hid = inputMapper.pointerMoveRel(fx, fy)
+                                                val count = sentHidEvents.incrementAndGet()
+                                                try {
+                                                    peripherals.sendEvent(hid, preferDatagram = true)
+                                                } catch (_: Exception) {
+                                                }
+                                                if (count == 1L || count % 10L == 0L) {
+                                                    updateTouchpadLabel(count)
+                                                }
+                                            }
+                                            touchFlushQueued.set(false)
+                                            if (pendingTouchDx.get() == 0 && pendingTouchDy.get() == 0) break
+                                            if (!touchFlushQueued.compareAndSet(false, true)) break
+                                        }
                                     }
-                                }
-                                if (count == 1L || count % 10L == 0L) {
-                                    updateTouchpadLabel(count)
                                 }
                             }
                         } else {
@@ -1484,6 +1531,24 @@ class MainActivity : AppCompatActivity() {
                 checkForUpdates(installedVersionName, tvUpdateView, manual = false)
             }
         }
+    }
+
+    private fun isPrivateLanHost(host: String): Boolean {
+        val h = host.trim().trimStart('[').trimEnd(']').lowercase()
+        if (h == "localhost" || h == "::1" || h.startsWith("127.") || h.startsWith("10.") || h.startsWith("192.168.")) {
+            return true
+        }
+        if (h.startsWith("fe80:") || ((h.startsWith("fc") || h.startsWith("fd")) && h.contains(':'))) {
+            return true
+        }
+        val parts = h.split('.')
+        if (parts.size == 4 && parts[0] == "172") {
+            val second = parts[1].toIntOrNull()
+            if (second != null && second in 16..31) {
+                return true
+            }
+        }
+        return false
     }
 
     override fun onDestroy() {
