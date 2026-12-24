@@ -13,6 +13,7 @@ import java.util.Base64
 class PersistentNodeStore(private val baseDir: File) {
     private val identityFile = File(baseDir, "identity.json")
     private val trustFile = File(baseDir, "trust_store.json")
+    private val endpointsFile = File(baseDir, "endpoints.json")
 
     fun loadOrCreateIdentity(): DeviceIdentity {
         if (identityFile.isFile) {
@@ -81,6 +82,88 @@ class PersistentNodeStore(private val baseDir: File) {
             )
         }
         writePrivateText(trustFile, arr.toString(2))
+    }
+
+    fun loadPeerEndpoints(): Map<String, String> {
+        if (!endpointsFile.isFile) {
+            return emptyMap()
+        }
+        return try {
+            val obj = JSONObject(endpointsFile.readText(StandardCharsets.UTF_8))
+            val epObj = obj.optJSONObject("endpoints") ?: return emptyMap()
+            val out = linkedMapOf<String, String>()
+            val keys = epObj.keys()
+            while (keys.hasNext()) {
+                val peerId = keys.next()
+                val ep = epObj.optString(peerId, "").trim()
+                if (peerId.isNotBlank() && ep.isNotEmpty()) {
+                    out[peerId] = ep
+                }
+            }
+            out
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun savePeerEndpoint(peerId: String, endpoint: String) {
+        val cleanPeerId = peerId.trim()
+        val cleanEndpoint = normalizeEndpoint(endpoint)
+        if (cleanPeerId.isEmpty() || cleanEndpoint.isEmpty()) {
+            return
+        }
+        ensurePrivateDir()
+        val root = loadEndpointsRoot()
+        val epObj = root.optJSONObject("endpoints") ?: JSONObject()
+        epObj.put(cleanPeerId, cleanEndpoint)
+        root.put("schema", "rigmesh.endpoints.v1")
+        root.put("endpoints", epObj)
+        root.put("last_host_endpoint", cleanEndpoint)
+        writePrivateText(endpointsFile, root.toString(2))
+    }
+
+    fun loadLastHostEndpoint(): String? {
+        if (!endpointsFile.isFile) {
+            return null
+        }
+        return try {
+            val obj = JSONObject(endpointsFile.readText(StandardCharsets.UTF_8))
+            obj.optString("last_host_endpoint", "").trim().takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun saveLastHostEndpoint(endpoint: String) {
+        val cleanEndpoint = normalizeEndpoint(endpoint)
+        if (cleanEndpoint.isEmpty()) {
+            return
+        }
+        ensurePrivateDir()
+        val root = loadEndpointsRoot()
+        root.put("schema", "rigmesh.endpoints.v1")
+        if (!root.has("endpoints")) {
+            root.put("endpoints", JSONObject())
+        }
+        root.put("last_host_endpoint", cleanEndpoint)
+        writePrivateText(endpointsFile, root.toString(2))
+    }
+
+    private fun loadEndpointsRoot(): JSONObject {
+        if (!endpointsFile.isFile) {
+            return JSONObject().put("schema", "rigmesh.endpoints.v1").put("endpoints", JSONObject())
+        }
+        return try {
+            JSONObject(endpointsFile.readText(StandardCharsets.UTF_8))
+        } catch (_: Exception) {
+            JSONObject().put("schema", "rigmesh.endpoints.v1").put("endpoints", JSONObject())
+        }
+    }
+
+    private fun normalizeEndpoint(endpoint: String): String {
+        return endpoint.trim()
+            .replace(Regex("^(tcp|udp)://", RegexOption.IGNORE_CASE), "")
+            .trimEnd('/')
     }
 
     private fun ensurePrivateDir() {

@@ -827,4 +827,196 @@ class RigmeshAndroidTest {
             server.stop()
         }
     }
+
+    @Test
+    fun phpLanPairingInteropVectorMatchesByteForByte() {
+        val dec = Base64.getDecoder()
+        val enc = Base64.getEncoder()
+
+        val clientPub = dec.decode("0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc=")
+        val hostPub = dec.decode("oJql9HpnWYAv+VX43C0qFKXJnSO+l/hkEn/5ODRVpPA=")
+        val clientPeerId = "peer_10ba682c8ad13513971e8b56"
+        val hostPeerId = "peer_1325b850c2871916eae203f0"
+        assertEquals(clientPeerId, DeviceIdentity.peerIdFromPublicKey(clientPub))
+        assertEquals(hostPeerId, DeviceIdentity.peerIdFromPublicKey(hostPub))
+
+        val clientNonce = dec.decode("MzMzMzMzMzMzMzMzMzMzMw==")
+        val hostNonce = dec.decode("RERERERERERERERERERERA==")
+        val challengeId = "0123456789abcdef"
+
+        val announce = JSONObject()
+            .put("v", 1)
+            .put("type", "discover_announce")
+            .put("nonce_b64", enc.encodeToString(clientNonce))
+            .put("peer_id", hostPeerId)
+            .put("public_key_b64", enc.encodeToString(hostPub))
+            .put("label", "desktop-rig")
+            .put("os_env", "windows")
+            .put("service_port", 45120)
+            .put("pairing_open", true)
+            .put("pairing_expires_in_sec", 300)
+            .put("sig_b64", "YVjaeMTqgCTFOLTFR6F/6fgNm6EKbE4hXxZSe1C8Z2aYb2Jq0JJ+J+TGJdfnFdCBDQ/TXw4NnKeN+QKyBn8wCQ==")
+        assertTrue(org.valgorithms.rigmesh.wan.LanPairingCrypto.verifyDiscoverAnnounce(announce, enc.encodeToString(clientNonce)))
+
+        val pairKey = org.valgorithms.rigmesh.wan.LanPairingCrypto.derivePairKey(
+            pin = "482 917",
+            clientPeerId = clientPeerId,
+            hostPeerId = hostPeerId,
+            clientNonceRaw = clientNonce,
+            hostNonceRaw = hostNonce,
+        )
+        assertEquals("EjE8jbK1pR7e0lFYfoJOS7Ah6yx71Az/OGsxC4XGOGU=", enc.encodeToString(pairKey))
+
+        val clientProof = org.valgorithms.rigmesh.wan.LanPairingCrypto.computeClientProof(pairKey, challengeId, clientPeerId, hostPeerId)
+        assertEquals("4XA3RQuvNwAUMsgRpJJm5SqHn838RAi6Ra5hEVHJ1kI=", enc.encodeToString(clientProof))
+
+        val hostProof = org.valgorithms.rigmesh.wan.LanPairingCrypto.computeHostProof(pairKey, challengeId, hostPeerId, clientPeerId)
+        val hostProofB64 = enc.encodeToString(hostProof)
+        assertEquals("EMhsy9sv1plfIKKN/wEoZgyOEAfNSNb1f+DsUMPq3sk=", hostProofB64)
+
+        val ackSig = dec.decode("SJYtn1gxqm7sVVwdfmzStZOt6SAVUo3mXEAaaSmxbPv06kffHkGuiPv+q1JDmiNgPEdGiilRJ5zxRrMM9NdGBQ==")
+        val ackTx = org.valgorithms.rigmesh.wan.LanPairingCrypto.pairAckTranscript(challengeId, hostPeerId, hostProofB64)
+        assertTrue(DeviceIdentity.verify(ackTx, ackSig, hostPub))
+
+        val initSig = dec.decode("d/nBrHw19uBGL3kH8OPJGox+0xRT32C/NkLi0uLRP2PnwL9/edeUouSTUWijFBYnGD7l0aTfgATMhZXV5P3JCw==")
+        val initTx = org.valgorithms.rigmesh.wan.LanPairingCrypto.pairInitTranscript(
+            clientPeerId,
+            enc.encodeToString(clientPub),
+            "android-phone",
+            "android",
+            45120,
+            listOf("observe", "compute", "stream_view"),
+            enc.encodeToString(clientNonce),
+        )
+        assertTrue(DeviceIdentity.verify(initTx, initSig, clientPub))
+    }
+
+    @Test
+    fun lanDiscoveryAndSixDigitPinPairingLoopbackAndLockout() {
+        val storeDir = java.nio.file.Files.createTempDirectory("rigmesh-lan-store-").toFile()
+        val hostId = DeviceIdentity.generate()
+        val clientId = DeviceIdentity.generate()
+        val hostTrust = TrustStore()
+        val clientTrust = TrustStore()
+        val responder = org.valgorithms.rigmesh.wan.LanPairingLoopbackResponder(
+            identity = hostId,
+            trustStore = hostTrust,
+            label = "desktop-rig",
+            osEnv = "windows",
+            servicePort = 45120,
+        )
+        val port = responder.start("127.0.0.1", 0)
+        try {
+            val closedList = org.valgorithms.rigmesh.wan.LanPairingClient.discover(
+                identity = clientId,
+                discoveryPort = port,
+                timeoutMs = 500,
+                explicitTargets = listOf("127.0.0.1"),
+            )
+            assertEquals(1, closedList.size)
+            assertFalse(closedList[0].pairingOpen)
+
+            responder.openPairingWindow("482917", ttlSeconds = 120L, maxAttempts = 5)
+            val openList = org.valgorithms.rigmesh.wan.LanPairingClient.discover(
+                identity = clientId,
+                discoveryPort = port,
+                timeoutMs = 500,
+                explicitTargets = listOf("127.0.0.1"),
+            )
+            assertEquals(1, openList.size)
+            assertTrue(openList[0].pairingOpen)
+
+            // Valid PIN (with space) mutually trusts both peers and persists endpoint
+            val res = org.valgorithms.rigmesh.wan.LanPairingClient.pairWithPin(
+                identity = clientId,
+                trustStore = clientTrust,
+                targetHost = "127.0.0.1",
+                discoveryPort = port,
+                pin = "482 917",
+                expectedHostPeerId = hostId.peerId,
+            )
+            assertEquals(hostId.peerId, res.peer.peerId)
+            assertEquals("127.0.0.1:45120", res.hostEndpoint)
+            assertTrue(clientTrust.get(hostId.peerId) != null)
+            assertTrue(hostTrust.get(clientId.peerId) != null)
+
+            val store = org.valgorithms.rigmesh.security.PersistentNodeStore(storeDir)
+            store.saveTrustStore(clientTrust)
+            store.savePeerEndpoint(res.peer.peerId, res.hostEndpoint)
+            assertEquals("127.0.0.1:45120", store.loadLastHostEndpoint())
+            assertEquals("127.0.0.1:45120", store.loadPeerEndpoints()[hostId.peerId])
+
+            // 5 consecutive wrong PINs lock out the pairing window
+            responder.openPairingWindow("135790", ttlSeconds = 120L, maxAttempts = 5)
+            val freshTrust = TrustStore()
+            for (i in 1..4) {
+                try {
+                    org.valgorithms.rigmesh.wan.LanPairingClient.pairWithPin(
+                        identity = clientId,
+                        trustStore = freshTrust,
+                        targetHost = "127.0.0.1",
+                        discoveryPort = port,
+                        pin = "000000",
+                    )
+                    fail("Wrong PIN must fail")
+                } catch (e: SecurityException) {
+                    assertTrue(e.message.orEmpty().contains("Wrong 6-digit PIN"))
+                }
+            }
+            try {
+                org.valgorithms.rigmesh.wan.LanPairingClient.pairWithPin(
+                    identity = clientId,
+                    trustStore = freshTrust,
+                    targetHost = "127.0.0.1",
+                    discoveryPort = port,
+                    pin = "000000",
+                )
+                fail("5th wrong PIN must lock out")
+            } catch (e: SecurityException) {
+                assertTrue(e.message.orEmpty().contains("too many wrong PIN"))
+            }
+            assertFalse(responder.isPairingOpen())
+            assertEquals(null, freshTrust.get(hostId.peerId))
+        } finally {
+            responder.close()
+            storeDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun inviteAndPairingOfferParserHandlesWrappedWhitespaceAndPhpSchema() {
+        val host = DeviceIdentity.generate()
+        val pubB64 = Base64.getEncoder().encodeToString(host.publicKey)
+        val wrappedPubB64 = pubB64.substring(0, 16) + "\n  " + pubB64.substring(16)
+        val now = 1_800_000_000L
+
+        val phpInviteJson = JSONObject()
+            .put("invite_code", "A1B2-C3D4-E5F6-0708")
+            .put("host_peer_id", host.peerId)
+            .put("host_public_key_b64", wrappedPubB64)
+            .put("host_label", "rigmesh-host")
+            .put("endpoint", "192.0.2.10:45120")
+            .put("scopes", org.json.JSONArray(listOf("observe", "compute", "stream_view", "input_pointer", "input_gamepad")))
+            .put("allowed_applications", org.json.JSONArray())
+            .put("max_bitrate_kbps", 12000)
+            .put("expires_at_unix", now + 86400L)
+            .put("wan_allowed", true)
+            .toString()
+
+        val parsed = org.valgorithms.rigmesh.wan.WanInviteClient.parseInviteBundle(phpInviteJson, nowUnix = now)
+        assertEquals(host.peerId, parsed.hostPeerId)
+        assertEquals("192.0.2.10:45120", parsed.endpoint)
+
+        val phpOfferJson = JSONObject()
+            .put("schema", "rigmesh.pairing.offer.v1")
+            .put("peer_id", host.peerId)
+            .put("public_key_b64", wrappedPubB64)
+            .put("label", "desktop-node")
+            .put("scopes", org.json.JSONArray(listOf("observe", "compute")))
+            .toString()
+        val trust = TrustStore()
+        val paired = org.valgorithms.rigmesh.security.PairingManager.parseAndTrustPeer(phpOfferJson, trust)
+        assertEquals(host.peerId, paired.peerId)
+        assertEquals("desktop-node", paired.label)
+    }
 }

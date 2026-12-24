@@ -59,7 +59,7 @@ object WanInviteClient {
         }
 
         val hostPeerId = obj.getString("host_peer_id").trim()
-        val hostPubB64 = obj.getString("host_public_key_b64").trim()
+        val hostPubB64 = obj.getString("host_public_key_b64").replace(Regex("\\s+"), "")
         val hostPubKey = Base64.getDecoder().decode(hostPubB64)
         require(hostPubKey.size == 32) { "Invalid host Ed25519 public key length." }
 
