@@ -56,6 +56,7 @@ import org.valgorithms.rigmesh.service.RigmeshNodeService
 import org.valgorithms.rigmesh.stream.AnnexBParser
 import org.valgorithms.rigmesh.stream.EncodedMediaFrame
 import org.valgorithms.rigmesh.stream.HardwareVideoDecoder
+import org.valgorithms.rigmesh.stream.ImaAdpcmAudioPlayer
 import org.valgorithms.rigmesh.stream.MediaTrack
 import org.valgorithms.rigmesh.stream.ReceiverFeedbackStats
 import org.valgorithms.rigmesh.stream.StreamReceiverClient
@@ -89,6 +90,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var activeStreamSessionId: String? = null
     @Volatile private var activeSurface: Surface? = null
     @Volatile private var videoDecoder: HardwareVideoDecoder? = null
+    @Volatile private var audioPlayer: ImaAdpcmAudioPlayer? = null
     @Volatile private var activeVideoMime: String = MediaFormat.MIMETYPE_VIDEO_AVC
     @Volatile private var lastKeyframeFrame: EncodedMediaFrame? = null
     @Volatile private var videoWidth: Int = 1280
@@ -574,6 +576,17 @@ class MainActivity : AppCompatActivity() {
                     var fpsWindowStartMs = System.currentTimeMillis()
                     var fpsWindowFrames = 0
                     stream.onFrame { frame ->
+                        if (frame.track == MediaTrack.AUDIO) {
+                            if (frame.codec == "ima-adpcm" ||
+                                (frame.payload.size == 488 && frame.payload[3] == 0.toByte() && frame.payload[7] == 0.toByte())
+                            ) {
+                                val player = synchronized(decoderLock) {
+                                    audioPlayer ?: ImaAdpcmAudioPlayer().also { audioPlayer = it }
+                                }
+                                player.playBlock(frame.payload)
+                            }
+                            return@onFrame
+                        }
                         if (frame.track != MediaTrack.VIDEO) return@onFrame
                         if (frame.isKeyframe) {
                             lastKeyframeFrame = frame
@@ -1466,6 +1479,8 @@ class MainActivity : AppCompatActivity() {
         synchronized(decoderLock) {
             videoDecoder?.release()
             videoDecoder = null
+            audioPlayer?.release()
+            audioPlayer = null
             lastKeyframeFrame = null
             activeVideoMime = MediaFormat.MIMETYPE_VIDEO_AVC
         }

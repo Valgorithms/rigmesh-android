@@ -1722,4 +1722,17 @@ class RigmeshAndroidTest {
             server.close()
         }
     }
+
+    @Test
+    fun imaAdpcmDecoderMatchesNativeVector() {
+        val encoded = byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 0, -9, -9, -9, -9, -9, -9, 127)
+        val expectedPcm = shortArrayOf(0, 0, 11, -11, 41, -41, 104, -104, 240, -240, 533, -533, 1164, -1164, -193, 193)
+        val decoded = org.valgorithms.rigmesh.stream.ImaAdpcmDecoder.decodeStereoBlock(encoded)
+        assertNotNull(decoded)
+        assertEquals(expectedPcm.size, decoded!!.size)
+        for (i in expectedPcm.indices) {
+            assertEquals("sample $i", expectedPcm[i], decoded[i])
+        }
+        assertNull(org.valgorithms.rigmesh.stream.ImaAdpcmDecoder.decodeStereoBlock(byteArrayOf(1, 2, 3)))
+    }
 }
