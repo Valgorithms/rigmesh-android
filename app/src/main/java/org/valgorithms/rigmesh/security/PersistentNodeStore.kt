@@ -38,6 +38,10 @@ class PersistentNodeStore(private val baseDir: File) {
         writePrivateText(identityFile, obj.toString(2))
     }
 
+    @Volatile private var cachedTrustStore: TrustStore? = null
+    @Volatile private var cachedTrustMtimeMs: Long = -1L
+    @Volatile private var cachedTrustLength: Long = -1L
+
     fun loadTrustStore(): TrustStore {
         val store = TrustStore()
         if (!trustFile.isFile) {
@@ -63,7 +67,27 @@ class PersistentNodeStore(private val baseDir: File) {
                 )
             )
         }
+        cachedTrustStore = store
+        cachedTrustMtimeMs = trustFile.lastModified()
+        cachedTrustLength = trustFile.length()
         return store
+    }
+
+    fun loadTrustStoreCached(): TrustStore {
+        val exists = trustFile.isFile
+        val mtime = if (exists) trustFile.lastModified() else 0L
+        val len = if (exists) trustFile.length() else 0L
+        val cached = cachedTrustStore
+        if (cached != null && mtime == cachedTrustMtimeMs && len == cachedTrustLength) {
+            return cached
+        }
+        val loaded = loadTrustStore()
+        if (!exists) {
+            cachedTrustStore = loaded
+            cachedTrustMtimeMs = 0L
+            cachedTrustLength = 0L
+        }
+        return loaded
     }
 
     fun saveTrustStore(trustStore: TrustStore) {
@@ -83,6 +107,9 @@ class PersistentNodeStore(private val baseDir: File) {
             )
         }
         writePrivateText(trustFile, arr.toString(2))
+        cachedTrustStore = null
+        cachedTrustMtimeMs = -1L
+        cachedTrustLength = -1L
     }
 
     fun loadPeerEndpoints(): Map<String, String> {

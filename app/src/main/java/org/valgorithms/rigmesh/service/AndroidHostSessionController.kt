@@ -32,7 +32,13 @@ class AndroidHostSessionController(
     private val clockMsProvider: () -> Long = { System.currentTimeMillis() },
     private val provenance: String = "measured",
 ) {
-    private data class StreamSession(val sessionId: String, val peerId: String, @Volatile var lastSeenMs: Long)
+    private data class StreamSession(
+        val sessionId: String,
+        val peerId: String,
+        @Volatile var lastSeenMs: Long,
+        val skipCrc: Boolean = false,
+        val maxFragmentPayload: Int = MediaPacketCodec.DEFAULT_MAX_FRAGMENT_PAYLOAD,
+    )
     private data class InputLease(val leaseId: String, val peerId: String, val grantedScopes: Set<String>, @Volatile var lastSeenMs: Long)
 
     private val streamSessions = ConcurrentHashMap<String, StreamSession>()
@@ -97,19 +103,39 @@ class AndroidHostSessionController(
     fun broadcastVideoFrame(
         frame: EncodedMediaFrame,
         sendDatagram: (String, ByteArray) -> Boolean,
+    ): Int = broadcastVideoFrameBatch(frame) { peerId, frags ->
+        var c = 0
+        for (frag in frags) {
+            if (sendDatagram(peerId, frag)) c++
+        }
+        c
+    }
+
+    fun broadcastVideoFrameBatch(
+        frame: EncodedMediaFrame,
+        sendDatagrams: (String, List<ByteArray>) -> Int,
     ): Int {
-        val peerIds = activeStreamPeerIds()
+        pruneExpired()
+        val trust = trustStoreProvider()
+        val peerIds = linkedSetOf<String>()
+        var allSkipCrc = true
+        var minMtu = 1400
+        for (sess in streamSessions.values) {
+            val peer = trust.get(sess.peerId)
+            if (peer != null && !peer.revoked) {
+                peerIds.add(sess.peerId)
+                if (!sess.skipCrc) allSkipCrc = false
+                if (sess.maxFragmentPayload < minMtu) minMtu = sess.maxFragmentPayload
+            }
+        }
         if (peerIds.isEmpty()) {
             return 0
         }
-        val frags = MediaPacketCodec.fragment(frame, MediaPacketCodec.DEFAULT_MAX_FRAGMENT_PAYLOAD)
+        val effectiveMtu = minMtu.coerceIn(512, 1400)
+        val frags = MediaPacketCodec.fragment(frame, effectiveMtu, skipCrc = allSkipCrc)
         var sentCount = 0
         for (peerId in peerIds) {
-            for (frag in frags) {
-                if (sendDatagram(peerId, frag)) {
-                    sentCount++
-                }
-            }
+            sentCount += sendDatagrams(peerId, frags)
         }
         return sentCount
     }
@@ -127,7 +153,9 @@ class AndroidHostSessionController(
         val sid = "asess_" + UUID.randomUUID().toString().replace("-", "").take(12)
         val nowMs = clockMsProvider()
         val nowSec = nowMs / 1000L
-        streamSessions[sid] = StreamSession(sid, remotePeerId, nowMs)
+        val skipCrc = header.optBoolean("rmms_skip_crc", false)
+        val maxFrag = header.optInt("max_fragment_payload", MediaPacketCodec.DEFAULT_MAX_FRAGMENT_PAYLOAD).coerceIn(512, 1400)
+        streamSessions[sid] = StreamSession(sid, remotePeerId, nowMs, skipCrc = skipCrc, maxFragmentPayload = maxFrag)
         onRequestKeyFrame()
 
         val width = videoWidthProvider().coerceAtLeast(160)

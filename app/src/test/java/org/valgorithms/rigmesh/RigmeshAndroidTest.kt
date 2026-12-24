@@ -8,6 +8,8 @@ import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -1589,5 +1591,148 @@ class RigmeshAndroidTest {
         } finally {
             server.stop()
         }
+    }
+
+    @Test
+    fun mediaPacketSkipCrcLutAndSingleAllocReassemblerWork() {
+        val sample = "hello-rigmesh-crc-check".toByteArray(StandardCharsets.UTF_8)
+        // Verify CRC-16/CCITT (poly 0x1021, init 0xFFFF) matches classic reference value for "123456789" -> 0x29B1
+        assertEquals(0x29B1, org.valgorithms.rigmesh.stream.MediaPacketCodec.crc16Ccitt("123456789".toByteArray(StandardCharsets.US_ASCII)))
+        assertEquals(
+            org.valgorithms.rigmesh.stream.MediaPacketCodec.crc16Ccitt(sample),
+            org.valgorithms.rigmesh.stream.MediaPacketCodec.crc16Ccitt(ByteArray(4) + sample + ByteArray(3), 4, sample.size),
+        )
+
+        val payload = ByteArray(5000) { i -> ((i * 31 + 7) and 0xFF).toByte() }
+        val frame = org.valgorithms.rigmesh.stream.EncodedMediaFrame(
+            org.valgorithms.rigmesh.stream.MediaTrack.VIDEO,
+            42L,
+            987654L,
+            true,
+            "h264",
+            payload,
+            1920,
+            1080,
+        )
+        val skipFrags = org.valgorithms.rigmesh.stream.MediaPacketCodec.fragment(frame, 1400, skipCrc = true)
+        assertEquals(4, skipFrags.size)
+        for (pkt in skipFrags) {
+            val flags = pkt[6].toInt() and 0xFF
+            assertTrue((flags and org.valgorithms.rigmesh.stream.MediaPacketCodec.FLAG_AEAD_AUTHENTICATED) != 0)
+            assertEquals(0, pkt[28].toInt())
+            assertEquals(0, pkt[29].toInt())
+        }
+
+        // Feed out-of-order into flat-array FrameReassembler
+        val reasm = org.valgorithms.rigmesh.stream.FrameReassembler()
+        var completed: org.valgorithms.rigmesh.stream.EncodedMediaFrame? = null
+        for (pkt in skipFrags.reversed()) {
+            val res = reasm.ingest(pkt, "h264")
+            if (res != null) completed = res
+        }
+        assertNotNull(completed)
+        assertEquals(42L, completed!!.frameId)
+        assertArrayEquals(payload, completed.payload)
+
+        // Single-pass AnnexB header scan finds SPS/PPS/IDR without copying P-slices
+        val sps = byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0xC0.toByte(), 0x1F)
+        val pps = byteArrayOf(0, 0, 0, 1, 0x68, 0xCE.toByte(), 0x3C, 0x80.toByte())
+        val idr = byteArrayOf(0, 0, 0, 1, 0x65, 0x88.toByte(), 0x11, 0x22)
+        val scanIdr = org.valgorithms.rigmesh.stream.AnnexBParser.scanH264Header(sps + pps + idr)
+        assertTrue(scanIdr.hasKeyframe)
+        assertArrayEquals(sps, scanIdr.sps)
+        assertArrayEquals(pps, scanIdr.pps)
+        val scanP = org.valgorithms.rigmesh.stream.AnnexBParser.scanH264Header(byteArrayOf(0, 0, 0, 1, 0x41, 0x9A.toByte(), 0x55))
+        assertFalse(scanP.hasKeyframe)
+        assertNull(scanP.sps)
+        assertNull(scanP.pps)
+    }
+
+    @Test
+    fun hostSessionNegotiatesSkipCrcAndMtuAndBatchSendsOverUdp() {
+        val hostId = DeviceIdentity.generate()
+        val peerId = DeviceIdentity.generate()
+        val trust = TrustStore().apply {
+            trust(TrustedPeer(peerId.peerId, peerId.publicKey, "pc", setOf("stream_view")))
+        }
+        val controller = org.valgorithms.rigmesh.service.AndroidHostSessionController(
+            localPeerId = hostId.peerId,
+            trustStoreProvider = { trust },
+            videoWidthProvider = { 1280 },
+            videoHeightProvider = { 720 },
+            isInputLiveProvider = { false },
+            gestureTranslator = org.valgorithms.rigmesh.peripherals.AndroidTouchGestureTranslator({ 1280 }, { 720 }),
+            onAction = {},
+            onRequestKeyFrame = {},
+        )
+        val openReply = controller.handleFrame(
+            Frame(
+                JSONObject()
+                    .put("op", "stream_open")
+                    .put("application_id", "android-screen")
+                    .put("rmms_skip_crc", true)
+                    .put("max_fragment_payload", 1400),
+            ),
+            peerId.peerId,
+        )
+        assertTrue(openReply.header.getBoolean("ok"))
+
+        val frame = org.valgorithms.rigmesh.stream.EncodedMediaFrame(
+            org.valgorithms.rigmesh.stream.MediaTrack.VIDEO,
+            1L,
+            1000L,
+            true,
+            "h264",
+            ByteArray(3000) { 0x42 },
+            1280,
+            720,
+        )
+        val capturedFrags = mutableListOf<ByteArray>()
+        val sent = controller.broadcastVideoFrameBatch(frame) { _, frags ->
+            capturedFrags.addAll(frags)
+            frags.size
+        }
+        assertEquals(3, sent)
+        assertEquals(3, capturedFrags.size)
+        assertTrue((capturedFrags[0][6].toInt() and org.valgorithms.rigmesh.stream.MediaPacketCodec.FLAG_AEAD_AUTHENTICATED) != 0)
+        assertTrue(capturedFrags[0].size <= 1430)
+
+        // Also exercise AndroidUdpLoopbackServer::sendDatagramsToPeer()
+        val server = org.valgorithms.rigmesh.wan.AndroidUdpLoopbackServer(
+            identity = hostId,
+            trustStore = trust,
+            handler = { f, pid -> controller.handleFrame(f, pid) },
+        )
+        val port = server.start("127.0.0.1", 0)
+        val clientTrust = TrustStore().apply {
+            trust(TrustedPeer(hostId.peerId, hostId.publicKey, "phone", setOf("stream_view")))
+        }
+        try {
+            org.valgorithms.rigmesh.wan.AndroidUdpTransportClient("127.0.0.1", port, peerId, clientTrust).use { udp ->
+                udp.connect()
+                val batchSent = server.sendDatagramsToPeer(peerId.peerId, capturedFrags)
+                assertEquals(3, batchSent)
+                val received = mutableListOf<ByteArray>()
+                repeat(3) {
+                    udp.receiveDatagram(1500)?.let { received.add(it) }
+                }
+                assertEquals(3, received.size)
+            }
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun imaAdpcmDecoderMatchesNativeVector() {
+        val encoded = byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 0, -9, -9, -9, -9, -9, -9, 127)
+        val expectedPcm = shortArrayOf(0, 0, 11, -11, 41, -41, 104, -104, 240, -240, 533, -533, 1164, -1164, -193, 193)
+        val decoded = org.valgorithms.rigmesh.stream.ImaAdpcmDecoder.decodeStereoBlock(encoded)
+        assertNotNull(decoded)
+        assertEquals(expectedPcm.size, decoded!!.size)
+        for (i in expectedPcm.indices) {
+            assertEquals("sample $i", expectedPcm[i], decoded[i])
+        }
+        assertNull(org.valgorithms.rigmesh.stream.ImaAdpcmDecoder.decodeStereoBlock(byteArrayOf(1, 2, 3)))
     }
 }

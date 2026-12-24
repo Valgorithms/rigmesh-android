@@ -56,51 +56,80 @@ object MediaPacketCodec {
 
     private const val FLAG_KEYFRAME = 0x01
     private const val FLAG_END_OF_FRAME = 0x02
+    const val FLAG_AEAD_AUTHENTICATED = 0x04
+
+    private val CRC16_TABLE = IntArray(256) { i ->
+        var crc = i shl 8
+        for (b in 0 until 8) {
+            crc = if ((crc and 0x8000) != 0) {
+                ((crc shl 1) xor 0x1021) and 0xFFFF
+            } else {
+                (crc shl 1) and 0xFFFF
+            }
+        }
+        crc and 0xFFFF
+    }
 
     fun fragment(
         frame: EncodedMediaFrame,
         maxFragmentPayloadBytes: Int = DEFAULT_MAX_FRAGMENT_PAYLOAD,
+        skipCrc: Boolean = false,
     ): List<ByteArray> {
         require(maxFragmentPayloadBytes >= 16) { "Fragment payload size must be at least 16 bytes." }
         val totalLen = frame.payload.size
         val fragCount = if (totalLen == 0) 1 else ceil(totalLen.toDouble() / maxFragmentPayloadBytes).toInt()
         require(fragCount <= 65535) { "Frame requires more than 65535 fragments." }
 
+        var baseFlags = 0
+        if (frame.isKeyframe) baseFlags = baseFlags or FLAG_KEYFRAME
+        if (skipCrc) baseFlags = baseFlags or FLAG_AEAD_AUTHENTICATED
+        val frameIdInt = (frame.frameId and 0xFFFFFFFFL).toInt()
+        val trackByte = frame.track.byteCode.toByte()
+
         val out = ArrayList<ByteArray>(fragCount)
         for (i in 0 until fragCount) {
             val start = i * maxFragmentPayloadBytes
             val end = minOf(totalLen, start + maxFragmentPayloadBytes)
-            val chunk = if (totalLen == 0) ByteArray(0) else frame.payload.copyOfRange(start, end)
-            var flags = 0
-            if (frame.isKeyframe) flags = flags or FLAG_KEYFRAME
-            if (i == fragCount - 1) flags = flags or FLAG_END_OF_FRAME
-            val crc = crc16Ccitt(chunk)
+            val chunkLen = end - start
+            val flags = if (i == fragCount - 1) baseFlags or FLAG_END_OF_FRAME else baseFlags
+            val crc = if (skipCrc || chunkLen == 0) {
+                if (skipCrc) 0 else 0xFFFF
+            } else {
+                crc16Ccitt(frame.payload, start, chunkLen)
+            }
 
-            val buf = ByteBuffer.allocate(HEADER_BYTES + chunk.size).order(ByteOrder.BIG_ENDIAN)
+            val pkt = ByteArray(HEADER_BYTES + chunkLen)
+            val buf = ByteBuffer.wrap(pkt).order(ByteOrder.BIG_ENDIAN)
             buf.put('R'.code.toByte())
             buf.put('M'.code.toByte())
             buf.put('M'.code.toByte())
             buf.put('S'.code.toByte())
             buf.put(VERSION.toByte())
-            buf.put(frame.track.byteCode.toByte())
+            buf.put(trackByte)
             buf.put(flags.toByte())
             buf.put(0.toByte())
-            buf.putInt((frame.frameId and 0xFFFFFFFFL).toInt())
+            buf.putInt(frameIdInt)
             buf.putShort((i and 0xFFFF).toShort())
             buf.putShort((fragCount and 0xFFFF).toShort())
             buf.putLong(frame.ptsUs)
-            buf.putInt(chunk.size)
+            buf.putInt(chunkLen)
             buf.putShort((crc and 0xFFFF).toShort())
-            buf.put(chunk)
-            out.add(buf.array())
+            if (chunkLen > 0) {
+                System.arraycopy(frame.payload, start, pkt, HEADER_BYTES, chunkLen)
+            }
+            out.add(pkt)
         }
         return out
     }
 
     fun decode(packet: ByteArray): MediaFragment {
         require(packet.size >= HEADER_BYTES) { "RMMS packet shorter than 30-byte header." }
-        val magic = String(packet, 0, 4, Charsets.US_ASCII)
-        require(magic == MAGIC) { "Invalid RMMS packet magic." }
+        require(
+            packet[0] == 'R'.code.toByte() &&
+                packet[1] == 'M'.code.toByte() &&
+                packet[2] == 'M'.code.toByte() &&
+                packet[3] == 'S'.code.toByte(),
+        ) { "Invalid RMMS packet magic." }
 
         val buf = ByteBuffer.wrap(packet).order(ByteOrder.BIG_ENDIAN)
         buf.position(4)
@@ -122,9 +151,12 @@ object MediaPacketCodec {
         val actualLen = (packet.size - HEADER_BYTES).toLong()
         require(actualLen == payloadLen) { "RMMS payload length mismatch." }
 
+        val skipCrc = (flags and FLAG_AEAD_AUTHENTICATED) != 0
+        if (!skipCrc) {
+            val computedCrc = crc16Ccitt(packet, HEADER_BYTES, packet.size - HEADER_BYTES)
+            require(computedCrc == expectedCrc) { "RMMS CRC-16 integrity check failed." }
+        }
         val payload = packet.copyOfRange(HEADER_BYTES, packet.size)
-        val computedCrc = crc16Ccitt(payload)
-        require(computedCrc == expectedCrc) { "RMMS CRC-16 integrity check failed." }
 
         return MediaFragment(
             track = track,
@@ -138,17 +170,12 @@ object MediaPacketCodec {
         )
     }
 
-    fun crc16Ccitt(data: ByteArray): Int {
+    fun crc16Ccitt(data: ByteArray, offset: Int = 0, length: Int = data.size - offset): Int {
         var crc = 0xFFFF
-        for (byte in data) {
-            crc = crc xor ((byte.toInt() and 0xFF) shl 8)
-            for (b in 0 until 8) {
-                crc = if ((crc and 0x8000) != 0) {
-                    ((crc shl 1) xor 0x1021) and 0xFFFF
-                } else {
-                    (crc shl 1) and 0xFFFF
-                }
-            }
+        val end = offset + length
+        for (i in offset until end) {
+            val idx = ((crc ushr 8) xor (data[i].toInt() and 0xFF)) and 0xFF
+            crc = ((crc shl 8) xor CRC16_TABLE[idx]) and 0xFFFF
         }
         return crc and 0xFFFF
     }
