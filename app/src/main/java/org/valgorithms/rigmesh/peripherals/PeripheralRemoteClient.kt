@@ -1,0 +1,72 @@
+package org.valgorithms.rigmesh.peripherals
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.valgorithms.rigmesh.protocol.Frame
+import org.valgorithms.rigmesh.vgpu.AndroidPoolClient
+import org.valgorithms.rigmesh.wan.AndroidUdpTransportClient
+
+/**
+ * Remote peripheral client supporting encrypted UDP RMHI datagram fast-path and TCP RPC fallback.
+ */
+class PeripheralRemoteClient(
+    private val udpClient: AndroidUdpTransportClient? = null,
+    private val tcpClient: AndroidPoolClient? = null,
+    private val host: String = "",
+    private val port: Int = 0,
+) {
+    fun acquireLease(
+        scopes: List<String>,
+        ttlSeconds: Int = 3600,
+        idleTimeoutSeconds: Int = 300,
+        requestFocusLock: Boolean = true,
+    ): JSONObject {
+        val scopeArr = JSONArray()
+        scopes.forEach { scopeArr.put(it) }
+        val reply = sendRpc(
+            "peripheral_lease_acquire",
+            JSONObject()
+                .put("scopes", scopeArr)
+                .put("ttl_seconds", ttlSeconds)
+                .put("idle_timeout_seconds", idleTimeoutSeconds)
+                .put("request_focus_lock", requestFocusLock),
+        )
+        return reply.header.optJSONObject("lease") ?: JSONObject()
+    }
+
+    fun releaseLease(leaseId: String? = null): JSONObject {
+        val header = JSONObject()
+        if (!leaseId.isNullOrBlank()) {
+            header.put("lease_id", leaseId)
+        }
+        return sendRpc("peripheral_lease_release", header).header
+    }
+
+    fun sendEvent(
+        event: HidEvent,
+        preferDatagram: Boolean = true,
+        applicationId: String? = null,
+    ): JSONObject? {
+        if (preferDatagram && udpClient != null && event.kind != InputEventKind.CLIPBOARD_SYNC) {
+            udpClient.sendDatagram(InputPacketCodec.encode(event))
+            return null
+        }
+        val header = JSONObject().put("event", event.toJson())
+        if (!applicationId.isNullOrBlank()) {
+            header.put("application_id", applicationId)
+        }
+        return sendRpc("peripheral_event", header).header
+    }
+
+    fun releaseAll(): JSONObject = sendRpc("peripheral_release_all").header
+
+    fun status(): JSONObject = sendRpc("peripheral_status").header
+
+    private fun sendRpc(op: String, extraHeader: JSONObject = JSONObject()): Frame {
+        if (udpClient != null) {
+            return udpClient.sendFrame(op, extraHeader)
+        }
+        val tcp = tcpClient ?: throw IllegalStateException("No UDP or TCP transport configured for PeripheralRemoteClient.")
+        return tcp.request(host, port, op, extraHeader)
+    }
+}
