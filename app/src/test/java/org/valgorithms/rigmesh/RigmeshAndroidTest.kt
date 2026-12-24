@@ -1019,4 +1019,77 @@ class RigmeshAndroidTest {
         assertEquals(host.peerId, paired.peerId)
         assertEquals("desktop-node", paired.label)
     }
+
+    @Test
+    fun streamAndPeripheralClientsSurfaceServerErrorsAndReportHidStatus() {
+        val clientId = DeviceIdentity.generate()
+        val serverId = DeviceIdentity.generate()
+        val pairTrust = TrustStore().apply {
+            trust(TrustedPeer(clientId.peerId, clientId.publicKey, "phone", setOf("observe", "stream_view", "input_pointer")))
+            trust(TrustedPeer(serverId.peerId, serverId.publicKey, "pc", setOf("observe", "stream_view", "input_pointer")))
+        }
+        val received = mutableListOf<org.valgorithms.rigmesh.peripherals.HidEvent>()
+        val server = org.valgorithms.rigmesh.wan.AndroidUdpLoopbackServer(
+            identity = serverId,
+            trustStore = pairTrust,
+            handler = { frame, _ ->
+                when (frame.header.optString("op")) {
+                    "stream_open" -> Frame(JSONObject().put("error", "policy_denied"))
+                    "peripheral_lease_acquire" -> Frame(JSONObject().put("error", "scope_denied"))
+                    "peripheral_status" -> Frame(JSONObject().put("ok", true).put("driver", "native-hid-bridge"))
+                    else -> Frame(JSONObject().put("ok", false))
+                }
+            },
+            datagramHandler = { bytes, _ ->
+                received.add(org.valgorithms.rigmesh.peripherals.InputPacketCodec.decode(bytes))
+            },
+        )
+        val port = server.start("127.0.0.1", 0)
+        try {
+            org.valgorithms.rigmesh.wan.AndroidUdpTransportClient("127.0.0.1", port, clientId, pairTrust).use { udp ->
+                val stream = org.valgorithms.rigmesh.stream.StreamReceiverClient(udpClient = udp)
+                val peripherals = org.valgorithms.rigmesh.peripherals.PeripheralRemoteClient(udpClient = udp)
+
+                try {
+                    stream.openSession("desktop")
+                    fail("Expected stream_open error to throw SecurityException")
+                } catch (e: SecurityException) {
+                    assertEquals("policy_denied", e.message)
+                }
+
+                try {
+                    peripherals.acquireLease(listOf("input_pointer"))
+                    fail("Expected peripheral_lease_acquire error to throw SecurityException")
+                } catch (e: SecurityException) {
+                    assertEquals("scope_denied", e.message)
+                }
+
+                val st = peripherals.status()
+                assertEquals("native-hid-bridge", st.getString("driver"))
+
+                val mapper = org.valgorithms.rigmesh.peripherals.TouchGamepadMapper()
+                peripherals.sendEvent(mapper.pointerButton(0, true), preferDatagram = true)
+                peripherals.sendEvent(mapper.pointerButton(0, false), preferDatagram = true)
+                peripherals.sendEvent(mapper.pointerButton(1, true), preferDatagram = true)
+                peripherals.sendEvent(mapper.pointerButton(1, false), preferDatagram = true)
+
+                val deadline = System.currentTimeMillis() + 1500L
+                while (received.size < 4 && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(10)
+                }
+                assertEquals(4, received.size)
+                assertEquals(org.valgorithms.rigmesh.peripherals.InputEventKind.POINTER_BUTTON, received[0].kind)
+                assertEquals(0, received[0].code)
+                assertTrue(received[0].pressed)
+                assertEquals(0, received[1].code)
+                assertFalse(received[1].pressed)
+                assertEquals(1, received[2].code)
+                assertTrue(received[2].pressed)
+                assertEquals(1, received[3].code)
+                assertFalse(received[3].pressed)
+            }
+        } finally {
+            server.close()
+        }
+    }
 }

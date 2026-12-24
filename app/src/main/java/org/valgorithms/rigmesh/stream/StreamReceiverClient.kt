@@ -65,6 +65,9 @@ class StreamReceiverClient(
             header.put("profile", profileJson)
         }
         val reply = sendRpc("stream_open", header)
+        if (reply.header.has("error") || !reply.header.optBoolean("ok", true)) {
+            throw SecurityException(reply.header.optString("error", "Stream session rejected."))
+        }
         val session = reply.header.optJSONObject("session") ?: JSONObject()
         val profile = session.optJSONObject("profile")
         if (profile != null) {
