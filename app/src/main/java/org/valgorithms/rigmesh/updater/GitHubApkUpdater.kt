@@ -102,19 +102,17 @@ object GitHubApkUpdater {
         val latest = normalizeVersion(tag)
         val assets = json.optJSONArray("assets") ?: JSONArray()
 
-        var apkName: String? = null
-        var apkUrl: String? = null
+        val selected = selectPreferredApkAsset(assets)
+        val apkName = selected?.first
+        val apkUrl = selected?.second
         var checksumUrl: String? = null
-
         for (i in 0 until assets.length()) {
             val asset = assets.getJSONObject(i)
             val name = asset.optString("name")
             val dl = asset.optString("browser_download_url")
             if (name.equals("SHA256SUMS.txt", ignoreCase = true) || name.equals("SHA256SUMS", ignoreCase = true)) {
                 checksumUrl = dl
-            } else if (apkName == null && name.endsWith(".apk", ignoreCase = true)) {
-                apkName = name
-                apkUrl = dl
+                break
             }
         }
 
@@ -145,6 +143,88 @@ object GitHubApkUpdater {
             release = release,
             message = if (newer) "Update $tag available." else "Already on latest version ($latest).",
         )
+    }
+
+    fun selectPreferredApkAsset(assets: JSONArray, preferDebug: Boolean = false): Pair<String, String>? {
+        val apks = mutableListOf<Pair<String, String>>()
+        for (i in 0 until assets.length()) {
+            val asset = assets.getJSONObject(i)
+            val name = asset.optString("name")
+            val dl = asset.optString("browser_download_url")
+            if (name.endsWith(".apk", ignoreCase = true) && dl.isNotBlank()) {
+                apks.add(name to dl)
+            }
+        }
+        if (apks.isEmpty()) return null
+
+        val signedRelease = apks.firstOrNull { (name, _) ->
+            !name.contains("-unsigned", ignoreCase = true) && !name.contains("-debug", ignoreCase = true)
+        }
+        val unsignedRelease = apks.firstOrNull { (name, _) ->
+            name.contains("-release-unsigned", ignoreCase = true)
+        }
+        val debugApk = apks.firstOrNull { (name, _) ->
+            name.contains("-debug", ignoreCase = true)
+        }
+
+        return if (preferDebug) {
+            debugApk ?: signedRelease ?: unsignedRelease ?: apks.first()
+        } else {
+            signedRelease ?: unsignedRelease ?: debugApk ?: apks.first()
+        }
+    }
+
+    fun downloadAndVerifyApk(
+        release: ApkReleaseInfo,
+        destDir: File,
+        downloadFn: (String, File) -> Unit = ::defaultDownload,
+    ): File {
+        val apkName = release.apkName?.trim().orEmpty()
+        val apkUrl = release.apkUrl?.trim().orEmpty()
+        val expectedSha = release.sha256?.trim().orEmpty()
+        require(apkUrl.isNotEmpty() && apkName.isNotEmpty()) { "Release has no downloadable APK asset." }
+        require(!expectedSha.isEmpty()) { "Missing required SHA-256 checksum for APK update." }
+        require(File(apkName).name == apkName && apkName != "." && apkName != "..") {
+            "Release APK name contains invalid path segments."
+        }
+
+        if (!destDir.exists()) {
+            destDir.mkdirs()
+        }
+        val partFile = File(destDir, "$apkName.part")
+        val finalFile = File(destDir, apkName)
+        if (partFile.exists()) partFile.delete()
+
+        downloadFn(apkUrl, partFile)
+        try {
+            verifyDownloadedApk(partFile, expectedSha)
+        } catch (e: Exception) {
+            if (partFile.exists()) partFile.delete()
+            throw e
+        }
+
+        if (finalFile.exists()) finalFile.delete()
+        if (!partFile.renameTo(finalFile)) {
+            partFile.copyTo(finalFile, overwrite = true)
+            partFile.delete()
+        }
+        return finalFile
+    }
+
+    private fun defaultDownload(url: String, dest: File) {
+        val conn = (URL(url).openConnection() as HttpURLConnection)
+        conn.requestMethod = "GET"
+        conn.connectTimeout = 15_000
+        conn.readTimeout = 30_000
+        conn.setRequestProperty("User-Agent", "rigmesh-android-updater")
+        if (conn.responseCode !in 200..299) {
+            throw IllegalStateException("APK download failed (HTTP ${conn.responseCode}).")
+        }
+        conn.inputStream.use { input ->
+            dest.outputStream().use { output ->
+                input.copyTo(output)
+            }
+        }
     }
 
     fun verifyDownloadedApk(apkFile: File, expectedSha256: String?): File {

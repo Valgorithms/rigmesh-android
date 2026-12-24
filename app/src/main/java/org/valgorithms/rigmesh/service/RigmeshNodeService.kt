@@ -4,8 +4,8 @@ import android.app.Service
 import android.content.Intent
 import android.os.IBinder
 import org.valgorithms.rigmesh.hardware.AndroidHardwareDiscovery
-import org.valgorithms.rigmesh.security.DeviceIdentity
-import org.valgorithms.rigmesh.security.TrustStore
+import org.valgorithms.rigmesh.policy.MobileSharePolicy
+import org.valgorithms.rigmesh.security.PersistentNodeStore
 import org.valgorithms.rigmesh.vgpu.AndroidWorkerServer
 
 class RigmeshNodeService : Service() {
@@ -19,12 +19,21 @@ class RigmeshNodeService : Service() {
         }
 
         if (workerServer == null) {
-            val identity = DeviceIdentity.generate()
-            val trustStore = TrustStore()
+            val store = PersistentNodeStore(filesDir)
+            val identity = store.loadOrCreateIdentity()
+            val trustStore = store.loadTrustStore()
             val server = AndroidWorkerServer(
                 identity = identity,
                 trustStore = trustStore,
                 inventoryProvider = { AndroidHardwareDiscovery.discover(applicationContext) },
+                policyProvider = {
+                    MobileSharePolicy(
+                        listenerEnabled = true,
+                        allowOnBattery = false,
+                        wifiOnly = true,
+                    )
+                },
+                snapshotProvider = { AndroidHardwareDiscovery.snapshotFromContext(applicationContext) },
             )
             server.start(bindAddress = "127.0.0.1", port = 0)
             workerServer = server
