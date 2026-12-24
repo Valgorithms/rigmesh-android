@@ -29,13 +29,23 @@ class RigmeshNodeService : Service() {
                 policyProvider = {
                     MobileSharePolicy(
                         listenerEnabled = true,
-                        allowOnBattery = false,
+                        allowOnBattery = true,
+                        minBatteryPercent = 25,
                         wifiOnly = true,
                     )
                 },
                 snapshotProvider = { AndroidHardwareDiscovery.snapshotFromContext(applicationContext) },
+                trustStoreProvider = { store.loadTrustStore() },
             )
-            server.start(bindAddress = "127.0.0.1", port = 0)
+            if (trustStore.allPeers().isNotEmpty()) {
+                try {
+                    server.start(bindAddress = "0.0.0.0", port = 45120)
+                } catch (_: Exception) {
+                    server.start(bindAddress = "0.0.0.0", port = 0)
+                }
+            } else {
+                server.start(bindAddress = "127.0.0.1", port = 0)
+            }
             workerServer = server
         }
         return START_NOT_STICKY

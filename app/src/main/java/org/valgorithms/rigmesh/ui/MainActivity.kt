@@ -1,6 +1,9 @@
 package org.valgorithms.rigmesh.ui
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.view.MotionEvent
@@ -10,11 +13,13 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.switchmaterial.SwitchMaterial
 import com.google.android.material.textfield.TextInputEditText
+import org.json.JSONObject
 import org.valgorithms.rigmesh.R
 import org.valgorithms.rigmesh.hardware.AndroidHardwareDiscovery
 import org.valgorithms.rigmesh.peripherals.PeripheralRemoteClient
 import org.valgorithms.rigmesh.peripherals.TouchGamepadMapper
 import org.valgorithms.rigmesh.policy.MobileSharePolicy
+import org.valgorithms.rigmesh.security.PairingManager
 import org.valgorithms.rigmesh.security.PersistentNodeStore
 import org.valgorithms.rigmesh.service.RigmeshNodeService
 import org.valgorithms.rigmesh.stream.StreamReceiverClient
@@ -42,6 +47,7 @@ class MainActivity : AppCompatActivity() {
         val tvPool = findViewById<TextView>(R.id.tvPoolStatus)
         val tvStream = findViewById<TextView>(R.id.tvStreamStatus)
         val tvUpdate = findViewById<TextView>(R.id.tvUpdateStatus)
+        val btnCopyOffer = findViewById<Button>(R.id.btnCopyOffer)
         val swWorker = findViewById<SwitchMaterial>(R.id.swShareWorker)
         val etHost = findViewById<TextInputEditText>(R.id.etHostAddress)
         val etInvite = findViewById<TextInputEditText>(R.id.etInviteCode)
@@ -73,13 +79,28 @@ class MainActivity : AppCompatActivity() {
         )
         tvHardware.text = "ID: ${identity.peerId.take(14)} | Devices: ${inventory.getInt("device_count")} | Battery: ${snapshot.batteryPercent}% | ${verdict.reason}"
 
+        btnCopyOffer.setOnClickListener {
+            val offer = PairingManager.createPairingOffer(
+                identity = identity,
+                label = "android-phone",
+                scopes = setOf("observe", "compute", "stream_view", "input_pointer", "input_gamepad"),
+            )
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("Rigmesh Pairing Offer", offer.toString()))
+            tvHardware.text = "Copied pairing offer (${identity.peerId.take(14)}) to clipboard."
+        }
+
         swWorker.setOnCheckedChangeListener { _, isChecked ->
             val intent = Intent(this, RigmeshNodeService::class.java).apply {
                 action = if (isChecked) RigmeshNodeService.ACTION_START else RigmeshNodeService.ACTION_STOP
             }
             startService(intent)
             tvHardware.text = if (isChecked) {
-                "Worker listener requested (loopback until paired). Guardrail checks active."
+                if (store.loadTrustStore().allPeers().isNotEmpty()) {
+                    "Worker listener started on port 45120 for paired peers. Guardrails active."
+                } else {
+                    "Worker listener requested (loopback until paired). Guardrail checks active."
+                }
             } else {
                 "Worker listener stopped."
             }
@@ -88,19 +109,34 @@ class MainActivity : AppCompatActivity() {
         btnRedeemInvite.setOnClickListener {
             val raw = etInvite.text?.toString()?.trim().orEmpty()
             if (raw.isEmpty()) {
-                tvStream.text = "Paste a WAN invite JSON bundle or code first."
+                tvStream.text = "Paste a pairing offer JSON, WAN invite JSON bundle, or code first."
                 return@setOnClickListener
             }
             try {
                 if (raw.startsWith("{")) {
-                    val bundle = WanInviteClient.parseInviteBundle(raw)
-                    val currentTrust = store.loadTrustStore()
-                    val peer = WanInviteClient.trustHostFromInvite(bundle, currentTrust)
-                    store.saveTrustStore(currentTrust)
-                    if (!bundle.endpoint.isNullOrBlank()) {
-                        etHost.setText(bundle.endpoint)
+                    val obj = JSONObject(raw)
+                    if (obj.has("peer_id") && obj.has("public_key_b64")) {
+                        val currentTrust = store.loadTrustStore()
+                        val peer = PairingManager.parseAndTrustPeer(raw, currentTrust)
+                        store.saveTrustStore(currentTrust)
+                        val endpoint = obj.optString("endpoint", "").trim()
+                        if (endpoint.isNotEmpty()) {
+                            etHost.setText(endpoint)
+                        }
+                        val msg = "Paired with ${peer.label} (${peer.peerId.take(14)})"
+                        tvStream.text = msg
+                        tvPool.text = msg
+                    } else {
+                        val bundle = WanInviteClient.parseInviteBundle(raw)
+                        val currentTrust = store.loadTrustStore()
+                        val peer = WanInviteClient.trustHostFromInvite(bundle, currentTrust)
+                        store.saveTrustStore(currentTrust)
+                        if (!bundle.endpoint.isNullOrBlank()) {
+                            etHost.setText(bundle.endpoint)
+                        }
+                        tvStream.text = "Imported WAN invite for ${peer.peerId.take(14)} (max ${bundle.maxBitrateKbps} kbps)."
+                        tvPool.text = "Paired with ${peer.label} (${peer.peerId.take(14)})"
                     }
-                    tvStream.text = "Imported WAN invite for ${peer.peerId.take(14)} (max ${bundle.maxBitrateKbps} kbps)."
                 } else if (WanInviteClient.isValidInviteCode(raw)) {
                     tvStream.text = "Invite code format valid. Provide the host JSON bundle with endpoint and Ed25519 key to pair."
                 } else {
