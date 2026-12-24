@@ -174,9 +174,11 @@ class SecureSession(
     private val rxSalt: ByteArray,
     private val txDirTag: String,
     private val rxDirTag: String,
+    private val allowOutOfOrderWindow: Boolean = false,
 ) {
     private var sendSeq: Long = 0L
     private var recvSeq: Long = 0L
+    private var replayWindowBits: Long = 0L
 
     init {
         require(txKey.size == 32 && rxKey.size == 32) { "Invalid AEAD session key length." }
@@ -200,14 +202,36 @@ class SecureSession(
         }
         val seqBytes = packet.copyOfRange(0, 8)
         val seq = ByteBuffer.wrap(seqBytes).order(ByteOrder.BIG_ENDIAN).long
-        if (seq <= recvSeq) {
-            throw SecurityException("Replay or out-of-order encrypted packet rejected.")
+        if (seq <= 0L) {
+            throw SecurityException("Invalid encrypted packet sequence number.")
         }
+
+        if (!allowOutOfOrderWindow) {
+            if (seq <= recvSeq) {
+                throw SecurityException("Replay or out-of-order encrypted packet rejected.")
+            }
+        } else if (seq <= recvSeq) {
+            val delta = recvSeq - seq
+            if (delta >= 64L || ((replayWindowBits ushr delta.toInt()) and 1L) != 0L) {
+                throw SecurityException("Replay or out-of-window encrypted packet rejected.")
+            }
+        }
+
         val ct = packet.copyOfRange(8, packet.size)
         val nonce = rxSalt + seqBytes
         val ad = rxDirTag.toByteArray(StandardCharsets.US_ASCII) + seqBytes
         val plaintext = XChaCha20Poly1305.decrypt(ct, ad, nonce, rxKey)
-        recvSeq = seq
+
+        if (!allowOutOfOrderWindow) {
+            recvSeq = seq
+        } else if (seq > recvSeq) {
+            val shift = seq - recvSeq
+            replayWindowBits = if (shift >= 64L) 1L else ((replayWindowBits shl shift.toInt()) or 1L)
+            recvSeq = seq
+        } else {
+            val delta = (recvSeq - seq).toInt()
+            replayWindowBits = replayWindowBits or (1L shl delta)
+        }
         return plaintext
     }
 }
@@ -234,7 +258,7 @@ class SessionHandshake(
             .put("sig", enc.encodeToString(sig))
     }
 
-    fun complete(peerHello: JSONObject): SecureSession {
+    fun complete(peerHello: JSONObject, allowOutOfOrderWindow: Boolean = false): SecureSession {
         val expectedRole = if (isServer) "server" else "client"
         val expectedPeerRole = if (isServer) "client" else "server"
         if (peerHello.optString("role") != expectedPeerRole) {
@@ -292,6 +316,7 @@ class SessionHandshake(
             rxSalt = peerSalt,
             txDirTag = txDir,
             rxDirTag = rxDir,
+            allowOutOfOrderWindow = allowOutOfOrderWindow,
         )
     }
 

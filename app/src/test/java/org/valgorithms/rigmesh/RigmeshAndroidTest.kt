@@ -414,4 +414,325 @@ class RigmeshAndroidTest {
             server.stop()
         }
     }
+
+    @Test
+    fun phpRmhiAndRmmsBinaryInteropVectorsMatchByteForByte() {
+        val dec = Base64.getDecoder()
+
+        val phpPtr = dec.decode("Uk1ISQEBAAAAAAAAACoAAAAAB1vNFQAAAAD////xAAAAKgAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        val phpGp = dec.decode("Uk1ISQEHAAAAAAAAAE0AAAAAOt5osQAAAQIAAAAAAAAAAAAAAAAAAQAFgAFAAAAA/5x//zA5")
+        val phpRel = dec.decode("Uk1ISQEIAAAAAAAAAGMAAAAAIR7NWQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+
+        val ptrEv = org.valgorithms.rigmesh.peripherals.HidEvent(
+            seq = 42,
+            timestampUs = 123456789,
+            kind = org.valgorithms.rigmesh.peripherals.InputEventKind.POINTER_MOVE_REL,
+            dx = -15,
+            dy = 42,
+        )
+        assertArrayEquals(phpPtr, org.valgorithms.rigmesh.peripherals.InputPacketCodec.encode(ptrEv))
+        val ptrDecoded = org.valgorithms.rigmesh.peripherals.InputPacketCodec.decode(phpPtr)
+        assertEquals(org.valgorithms.rigmesh.peripherals.InputEventKind.POINTER_MOVE_REL, ptrDecoded.kind)
+        assertEquals(-15, ptrDecoded.dx)
+        assertEquals(42, ptrDecoded.dy)
+
+        val gpEv = org.valgorithms.rigmesh.peripherals.HidEvent(
+            seq = 77,
+            timestampUs = 987654321,
+            kind = org.valgorithms.rigmesh.peripherals.InputEventKind.GAMEPAD_STATE,
+            pressed = true,
+            gamepadSlot = 2,
+            gamepadButtons = 0x00010005,
+            axes = listOf(-32767, 16384, 0, -100, 32767, 12345),
+        )
+        assertArrayEquals(phpGp, org.valgorithms.rigmesh.peripherals.InputPacketCodec.encode(gpEv))
+        val gpDecoded = org.valgorithms.rigmesh.peripherals.InputPacketCodec.decode(phpGp)
+        assertEquals(2, gpDecoded.gamepadSlot)
+        assertEquals(0x00010005, gpDecoded.gamepadButtons)
+        assertEquals(listOf(-32767, 16384, 0, -100, 32767, 12345), gpDecoded.axes)
+
+        val relEv = org.valgorithms.rigmesh.peripherals.HidEvent(
+            seq = 99,
+            timestampUs = 555666777,
+            kind = org.valgorithms.rigmesh.peripherals.InputEventKind.RELEASE_ALL,
+        )
+        assertArrayEquals(phpRel, org.valgorithms.rigmesh.peripherals.InputPacketCodec.encode(relEv))
+
+        val videoPayload = ByteArray(3200) { i -> ((i * 37 + 13) and 0xFF).toByte() }
+        val vidFrags = org.valgorithms.rigmesh.stream.MediaPacketCodec.fragment(
+            org.valgorithms.rigmesh.stream.EncodedMediaFrame(
+                track = org.valgorithms.rigmesh.stream.MediaTrack.VIDEO,
+                frameId = 7L,
+                ptsUs = 16667L,
+                isKeyframe = true,
+                codec = "h265",
+                payload = videoPayload,
+            ),
+            1170,
+        )
+        val phpVid = listOf(
+            dec.decode("Uk1NUwEBAQAAAAAHAAAAAwAAAAAAAEEbAAAEkmJoDTJXfKHG6xA1Wn+kye4TOF2Cp8zxFjtgharP9Bk+Y4it0vccQWaLsNX6H0RpjrPY/SJHbJG22wAlSm+Uud4DKE1yl7zhBitQdZq/5AkuU3idwucMMVZ7oMXqDzRZfqPI7RI3XIGmy/AVOl+Eqc7zGD1ih6zR9htAZYqv1PkeQ2iNstf8IUZrkLXa/yRJbpO43QInTHGWu+AFKk90mb7jCC1Sd5zB5gswVXqfxOkOM1h9osfsETZbgKXK7xQ5XoOozfIXPGGGq9D1Gj9kia7T+B1CZ4yx1vsgRWqPtNn+I0htkrfcASZLcJW63wQpTnOYveIHLFF2m8DlCi9UeZ7D6A0yV3yhxusQNVp/pMnuEzhdgqfM8RY7YIWqz/QZPmOIrdL3HEFmi7DV+h9EaY6z2P0iR2yRttsAJUpvlLneAyhNcpe84QYrUHWav+QJLlN4ncLnDDFWe6DF6g80WX6jyO0SN1yBpsvwFTpfhKnO8xg9Yoes0fYbQGWKr9T5HkNojbLX/CFGa5C12v8kSW6TuN0CJ0xxlrvgBSpPdJm+4wgtUnecweYLMFV6n8TpDjNYfaLH7BE2W4Clyu8UOV6DqM3yFzxhhqvQ9Ro/ZImu0/gdQmeMsdb7IEVqj7TZ/iNIbZK33AEmS3CVut8EKU5zmL3iByxRdpvA5QovVHmew+gNMld8ocbrEDVaf6TJ7hM4XYKnzPEWO2CFqs/0GT5jiK3S9xxBZouw1fofRGmOs9j9IkdskbbbACVKb5S53gMoTXKXvOEGK1B1mr/kCS5TeJ3C5wwxVnugxeoPNFl+o8jtEjdcgabL8BU6X4SpzvMYPWKHrNH2G0Bliq/U+R5DaI2y1/whRmuQtdr/JEluk7jdAidMcZa74AUqT3SZvuMILVJ3nMHmCzBVep/E6Q4zWH2ix+wRNluApcrvFDleg6jN8hc8YYar0PUaP2SJrtP4HUJnjLHW+yBFao+02f4jSG2St9wBJktwlbrfBClOc5i94gcsUXabwOUKL1R5nsPoDTJXfKHG6xA1Wn+kye4TOF2Cp8zxFjtgharP9Bk+Y4it0vccQWaLsNX6H0RpjrPY/SJHbJG22wAlSm+Uud4DKE1yl7zhBitQdZq/5AkuU3idwucMMVZ7oMXqDzRZfqPI7RI3XIGmy/AVOl+Eqc7zGD1ih6zR9htAZYqv1PkeQ2iNstf8IUZrkLXa/yRJbpO43QInTHGWu+AFKk90mb7jCC1Sd5zB5gswVXqfxOkOM1h9osfsETZbgKXK7xQ5XoOozfIXPGGGq9D1Gj9kia7T+B1CZ4yx1vsgRWqPtNn+I0htkrfcASZLcJW63wQpTnOYveIHLFF2m8DlCi9UeZ7D6A0yV3yhxusQNVp/pMnuEzhdgqfM8RY7YIWqz/QZPmOIrdL3HEFmi7DV+h9EaY6z2P0iR2yRttsAJUpvlLneAyhNcpe84QYrUHWav+QJLlN4ncLnDDFWe6DF6g80WX6jyO0SN1yBpsvwFTpfhKnO8xg9Yoes0fYbQGWKr9T5HkNojbLX/CFGa5C12v8kSW6TuN0C"),
+            dec.decode("Uk1NUwEBAQAAAAAHAAEAAwAAAAAAAEEbAAAEkpc0J0xxlrvgBSpPdJm+4wgtUnecweYLMFV6n8TpDjNYfaLH7BE2W4Clyu8UOV6DqM3yFzxhhqvQ9Ro/ZImu0/gdQmeMsdb7IEVqj7TZ/iNIbZK33AEmS3CVut8EKU5zmL3iByxRdpvA5QovVHmew+gNMld8ocbrEDVaf6TJ7hM4XYKnzPEWO2CFqs/0GT5jiK3S9xxBZouw1fofRGmOs9j9IkdskbbbACVKb5S53gMoTXKXvOEGK1B1mr/kCS5TeJ3C5wwxVnugxeoPNFl+o8jtEjdcgabL8BU6X4SpzvMYPWKHrNH2G0Bliq/U+R5DaI2y1/whRmuQtdr/JEluk7jdAidMcZa74AUqT3SZvuMILVJ3nMHmCzBVep/E6Q4zWH2ix+wRNluApcrvFDleg6jN8hc8YYar0PUaP2SJrtP4HUJnjLHW+yBFao+02f4jSG2St9wBJktwlbrfBClOc5i94gcsUXabwOUKL1R5nsPoDTJXfKHG6xA1Wn+kye4TOF2Cp8zxFjtgharP9Bk+Y4it0vccQWaLsNX6H0RpjrPY/SJHbJG22wAlSm+Uud4DKE1yl7zhBitQdZq/5AkuU3idwucMMVZ7oMXqDzRZfqPI7RI3XIGmy/AVOl+Eqc7zGD1ih6zR9htAZYqv1PkeQ2iNstf8IUZrkLXa/yRJbpO43QInTHGWu+AFKk90mb7jCC1Sd5zB5gswVXqfxOkOM1h9osfsETZbgKXK7xQ5XoOozfIXPGGGq9D1Gj9kia7T+B1CZ4yx1vsgRWqPtNn+I0htkrfcASZLcJW63wQpTnOYveIHLFF2m8DlCi9UeZ7D6A0yV3yhxusQNVp/pMnuEzhdgqfM8RY7YIWqz/QZPmOIrdL3HEFmi7DV+h9EaY6z2P0iR2yRttsAJUpvlLneAyhNcpe84QYrUHWav+QJLlN4ncLnDDFWe6DF6g80WX6jyO0SN1yBpsvwFTpfhKnO8xg9Yoes0fYbQGWKr9T5HkNojbLX/CFGa5C12v8kSW6TuN0CJ0xxlrvgBSpPdJm+4wgtUnecweYLMFV6n8TpDjNYfaLH7BE2W4Clyu8UOV6DqM3yFzxhhqvQ9Ro/ZImu0/gdQmeMsdb7IEVqj7TZ/iNIbZK33AEmS3CVut8EKU5zmL3iByxRdpvA5QovVHmew+gNMld8ocbrEDVaf6TJ7hM4XYKnzPEWO2CFqs/0GT5jiK3S9xxBZouw1fofRGmOs9j9IkdskbbbACVKb5S53gMoTXKXvOEGK1B1mr/kCS5TeJ3C5wwxVnugxeoPNFl+o8jtEjdcgabL8BU6X4SpzvMYPWKHrNH2G0Bliq/U+R5DaI2y1/whRmuQtdr/JEluk7jdAidMcZa74AUqT3SZvuMILVJ3nMHmCzBVep/E6Q4zWH2ix+wRNluApcrvFDleg6jN8hc8YYar0PUaP2SJrtP4HUJnjLHW+yBFao+02f4jSG2St9wBJktwlbrfBClOc5i94gcsUXabwOUKL1R5nsPoDTJXfKHG6xA1Wn+kye4TOF2Cp8zxFjtgharP9Bk+Y4it0vcc"),
+            dec.decode("Uk1NUwEBAwAAAAAHAAIAAwAAAAAAAEEbAAADXBeGQWaLsNX6H0RpjrPY/SJHbJG22wAlSm+Uud4DKE1yl7zhBitQdZq/5AkuU3idwucMMVZ7oMXqDzRZfqPI7RI3XIGmy/AVOl+Eqc7zGD1ih6zR9htAZYqv1PkeQ2iNstf8IUZrkLXa/yRJbpO43QInTHGWu+AFKk90mb7jCC1Sd5zB5gswVXqfxOkOM1h9osfsETZbgKXK7xQ5XoOozfIXPGGGq9D1Gj9kia7T+B1CZ4yx1vsgRWqPtNn+I0htkrfcASZLcJW63wQpTnOYveIHLFF2m8DlCi9UeZ7D6A0yV3yhxusQNVp/pMnuEzhdgqfM8RY7YIWqz/QZPmOIrdL3HEFmi7DV+h9EaY6z2P0iR2yRttsAJUpvlLneAyhNcpe84QYrUHWav+QJLlN4ncLnDDFWe6DF6g80WX6jyO0SN1yBpsvwFTpfhKnO8xg9Yoes0fYbQGWKr9T5HkNojbLX/CFGa5C12v8kSW6TuN0CJ0xxlrvgBSpPdJm+4wgtUnecweYLMFV6n8TpDjNYfaLH7BE2W4Clyu8UOV6DqM3yFzxhhqvQ9Ro/ZImu0/gdQmeMsdb7IEVqj7TZ/iNIbZK33AEmS3CVut8EKU5zmL3iByxRdpvA5QovVHmew+gNMld8ocbrEDVaf6TJ7hM4XYKnzPEWO2CFqs/0GT5jiK3S9xxBZouw1fofRGmOs9j9IkdskbbbACVKb5S53gMoTXKXvOEGK1B1mr/kCS5TeJ3C5wwxVnugxeoPNFl+o8jtEjdcgabL8BU6X4SpzvMYPWKHrNH2G0Bliq/U+R5DaI2y1/whRmuQtdr/JEluk7jdAidMcZa74AUqT3SZvuMILVJ3nMHmCzBVep/E6Q4zWH2ix+wRNluApcrvFDleg6jN8hc8YYar0PUaP2SJrtP4HUJnjLHW+yBFao+02f4jSG2St9wBJktwlbrfBClOc5i94gcsUXabwOUKL1R5nsPoDTJXfKHG6xA1Wn+kye4TOF2Cp8zxFjtgharP9Bk+Y4it0vccQWaLsNX6H0RpjrPY/SJHbJG22wAlSm+Uud4DKE1yl7zhBitQdZq/5AkuU3idwucMMVZ7oMXqDzRZfqPI7RI3XIGmy/AVOl+Eqc7zGD1ih6zR9htAZYqv1PkeQ2g="),
+        )
+        assertEquals(3, vidFrags.size)
+        for (i in 0 until 3) {
+            assertArrayEquals(phpVid[i], vidFrags[i])
+        }
+
+        val phpAud = dec.decode("Uk1NUwECAgAAAAAMAAAAAQAAAAAAAE4gAAAAF646b3B1cy1mcmFtZS1ieXRlcy0wMTIzNDU=")
+        val audFrags = org.valgorithms.rigmesh.stream.MediaPacketCodec.fragment(
+            org.valgorithms.rigmesh.stream.EncodedMediaFrame(
+                track = org.valgorithms.rigmesh.stream.MediaTrack.AUDIO,
+                frameId = 12L,
+                ptsUs = 20000L,
+                isKeyframe = false,
+                codec = "opus",
+                payload = "opus-frame-bytes-012345".toByteArray(StandardCharsets.US_ASCII),
+            ),
+            1170,
+        )
+        assertArrayEquals(phpAud, audFrags[0])
+
+        val tampered = phpAud.copyOf()
+        tampered[tampered.size - 1] = (tampered[tampered.size - 1].toInt() xor 0x01).toByte()
+        try {
+            org.valgorithms.rigmesh.stream.MediaPacketCodec.decode(tampered)
+            fail("Tampered RMMS packet must fail CRC-16 check")
+        } catch (_: IllegalArgumentException) {
+        }
+    }
+
+    @Test
+    fun frameReassemblerHandlesOutOfOrderAndSignalsIdrRecoveryOnDrop() {
+        val reassembler = org.valgorithms.rigmesh.stream.FrameReassembler()
+        val f1Payload = ByteArray(2500) { i -> (i and 0xFF).toByte() }
+        val f1Frags = org.valgorithms.rigmesh.stream.MediaPacketCodec.fragment(
+            org.valgorithms.rigmesh.stream.EncodedMediaFrame(org.valgorithms.rigmesh.stream.MediaTrack.VIDEO, 1L, 0L, true, "h265", f1Payload),
+            1170,
+        )
+        // Out-of-order delivery
+        assertEquals(null, reassembler.ingest(f1Frags[2]))
+        assertEquals(null, reassembler.ingest(f1Frags[0]))
+        val assembled1 = reassembler.ingest(f1Frags[1])
+        assertTrue(assembled1 != null)
+        assertArrayEquals(f1Payload, assembled1!!.payload)
+        assertFalse(reassembler.needsIdrRecovery())
+
+        // Skip frame 2 -> frame 3 triggers IDR recovery
+        val f3Frag = org.valgorithms.rigmesh.stream.MediaPacketCodec.fragment(
+            org.valgorithms.rigmesh.stream.EncodedMediaFrame(org.valgorithms.rigmesh.stream.MediaTrack.VIDEO, 3L, 33333L, false, "h265", byteArrayOf(1, 2, 3, 4)),
+            1170,
+        )
+        assertTrue(reassembler.ingest(f3Frag[0]) != null)
+        assertTrue(reassembler.needsIdrRecovery())
+        assertEquals(1L, reassembler.droppedVideoFrames())
+
+        // Keyframe 4 clears IDR recovery flag
+        val f4Frag = org.valgorithms.rigmesh.stream.MediaPacketCodec.fragment(
+            org.valgorithms.rigmesh.stream.EncodedMediaFrame(org.valgorithms.rigmesh.stream.MediaTrack.VIDEO, 4L, 50000L, true, "h265", byteArrayOf(5, 6, 7, 8)),
+            1170,
+        )
+        assertTrue(reassembler.ingest(f4Frag[0]) != null)
+        assertFalse(reassembler.needsIdrRecovery())
+    }
+
+    @Test
+    fun wanInviteClientValidatesSignatureExpiryAndStripsForbiddenGuestScopes() {
+        val host = DeviceIdentity.generate()
+        val guest = DeviceIdentity.generate()
+        val now = 1_800_000_000L
+        val bundleJson = JSONObject()
+            .put("invite_code", "abcd-1234-ef56-7890")
+            .put("host_peer_id", host.peerId)
+            .put("host_public_key_b64", Base64.getEncoder().encodeToString(host.publicKey))
+            .put("host_label", "gaming-rig")
+            .put("endpoint", "203.0.113.10:45820")
+            .put("scopes", org.json.JSONArray().put("stream_view").put("input_gamepad").put("lifecycle").put("control").put("storage_write"))
+            .put("allowed_applications", org.json.JSONArray().put("brawlhalla"))
+            .put("max_bitrate_kbps", 12000)
+            .put("expires_at_unix", now + 3600L)
+            .put("wan_allowed", true)
+            .toString()
+
+        val parsed = org.valgorithms.rigmesh.wan.WanInviteClient.parseInviteBundle(bundleJson, nowUnix = now)
+        assertEquals("ABCD-1234-EF56-7890", parsed.inviteCode)
+        assertEquals(setOf("stream_view", "input_gamepad"), parsed.scopes)
+
+        val trust = TrustStore()
+        val trusted = org.valgorithms.rigmesh.wan.WanInviteClient.trustHostFromInvite(parsed, trust, nowUnix = now)
+        assertEquals(host.peerId, trusted.peerId)
+        assertEquals(setOf("stream_view", "input_gamepad"), trusted.scopes)
+
+        val redeemReq = org.valgorithms.rigmesh.wan.WanInviteClient.buildRedeemRequest(parsed.inviteCode, guest, "android-phone")
+        assertEquals("guest_redeem", redeemReq.getString("op"))
+        assertEquals(guest.peerId, redeemReq.getString("peer_id"))
+
+        // Expired invite rejected
+        try {
+            org.valgorithms.rigmesh.wan.WanInviteClient.parseInviteBundle(bundleJson, nowUnix = now + 4000L)
+            fail("Expired invite must be rejected")
+        } catch (_: SecurityException) {
+        }
+
+        // Spoofed peer_id rejected
+        val spoofed = JSONObject(bundleJson).put("host_peer_id", "peer_000000000000000000000000").toString()
+        try {
+            org.valgorithms.rigmesh.wan.WanInviteClient.parseInviteBundle(spoofed, nowUnix = now)
+            fail("Spoofed host_peer_id must be rejected")
+        } catch (_: SecurityException) {
+        }
+    }
+
+    @Test
+    fun udpTransportClientStreamAndPeripheralRoundTripWithOutOfOrderWindowAndReplayProtection() {
+        // 1. Sliding 64-packet UDP anti-replay window unit verification
+        val a = DeviceIdentity.generate()
+        val b = DeviceIdentity.generate()
+        val pairTrust = TrustStore().apply {
+            trust(TrustedPeer(a.peerId, a.publicKey, "a"))
+            trust(TrustedPeer(b.peerId, b.publicKey, "b"))
+        }
+        val hsA = SessionHandshake(a, pairTrust, isServer = false)
+        val hsB = SessionHandshake(b, pairTrust, isServer = true)
+        val hA = hsA.createHello()
+        val hB = hsB.createHello()
+        val sA = hsA.complete(hB, allowOutOfOrderWindow = true)
+        val sB = hsB.complete(hA, allowOutOfOrderWindow = true)
+
+        val p1 = sA.encrypt("pkt1".toByteArray())
+        val p2 = sA.encrypt("pkt2".toByteArray())
+        val p3 = sA.encrypt("pkt3".toByteArray())
+        assertEquals("pkt3", String(sB.decrypt(p3), StandardCharsets.UTF_8))
+        assertEquals("pkt1", String(sB.decrypt(p1), StandardCharsets.UTF_8))
+        assertEquals("pkt2", String(sB.decrypt(p2), StandardCharsets.UTF_8))
+        try {
+            sB.decrypt(p1)
+            fail("Replayed UDP packet must be rejected")
+        } catch (_: SecurityException) {
+        }
+
+        // 2. Full loopback encrypted UDP StreamReceiverClient + PeripheralRemoteClient round-trip
+        val receivedHid = mutableListOf<org.valgorithms.rigmesh.peripherals.HidEvent>()
+        var feedbackSeen = false
+        var releaseAllSeen = false
+
+        val server = org.valgorithms.rigmesh.wan.AndroidUdpLoopbackServer(
+            identity = b,
+            trustStore = pairTrust,
+            handler = { frame, _ ->
+                when (frame.header.optString("op")) {
+                    "stream_open" -> Frame(
+                        JSONObject()
+                            .put("ok", true)
+                            .put(
+                                "session",
+                                JSONObject()
+                                    .put("session_id", "strm_udp_1")
+                                    .put("profile", JSONObject().put("video_codec", "h265").put("audio_codec", "opus")),
+                            )
+                    )
+                    "stream_feedback" -> {
+                        feedbackSeen = true
+                        Frame(JSONObject().put("ok", true).put("action", "hold"))
+                    }
+                    "peripheral_lease_acquire" -> Frame(
+                        JSONObject()
+                            .put("ok", true)
+                            .put("lease", JSONObject().put("lease_id", "lease_udp_1")),
+                    )
+                    "peripheral_release_all" -> {
+                        releaseAllSeen = true
+                        Frame(JSONObject().put("ok", true).put("released_events", 2))
+                    }
+                    else -> Frame(JSONObject().put("ok", false))
+                }
+            },
+            datagramHandler = { bytes, _ ->
+                receivedHid.add(org.valgorithms.rigmesh.peripherals.InputPacketCodec.decode(bytes))
+            },
+            enableStunResponder = true,
+        )
+
+        val port = server.start("127.0.0.1", 0)
+        try {
+            org.valgorithms.rigmesh.wan.AndroidUdpTransportClient("127.0.0.1", port, a, pairTrust).use { udp ->
+                assertTrue(udp.probeRttMs() >= 0.0)
+                val streamClient = org.valgorithms.rigmesh.stream.StreamReceiverClient(udpClient = udp)
+                val assembledFrames = mutableListOf<org.valgorithms.rigmesh.stream.EncodedMediaFrame>()
+                streamClient.onFrame { assembledFrames.add(it) }
+
+                val session = streamClient.openSession("desktop")
+                assertEquals("strm_udp_1", session.getString("session_id"))
+
+                val idrPayload = ByteArray(2800) { i -> ((i * 19 + 3) and 0xFF).toByte() }
+                val frags = org.valgorithms.rigmesh.stream.MediaPacketCodec.fragment(
+                    org.valgorithms.rigmesh.stream.EncodedMediaFrame(
+                        org.valgorithms.rigmesh.stream.MediaTrack.VIDEO,
+                        1L,
+                        0L,
+                        true,
+                        "h265",
+                        idrPayload,
+                    ),
+                    1170,
+                )
+                for (frag in frags) {
+                    assertTrue(server.sendDatagramToFirstPeer(frag))
+                }
+                repeat(frags.size) {
+                    udp.receiveDatagram(1500)
+                }
+                assertEquals(1, assembledFrames.size)
+                assertArrayEquals(idrPayload, assembledFrames[0].payload)
+
+                val fb = streamClient.sendFeedback(
+                    org.valgorithms.rigmesh.stream.ReceiverFeedbackStats("strm_udp_1", 12.5, 0.0, 1.2),
+                )
+                assertTrue(fb.getBoolean("ok"))
+                assertTrue(feedbackSeen)
+
+                val peripherals = org.valgorithms.rigmesh.peripherals.PeripheralRemoteClient(udpClient = udp)
+                val lease = peripherals.acquireLease(listOf("input_pointer", "input_gamepad"))
+                assertEquals("lease_udp_1", lease.getString("lease_id"))
+
+                val mapper = org.valgorithms.rigmesh.peripherals.TouchGamepadMapper()
+                peripherals.sendEvent(mapper.pointerMoveRel(12, -8), preferDatagram = true)
+                peripherals.sendEvent(mapper.gamepadState(0x03, 0.5f, -0.5f, 0f, 0f, 1.0f, 0f), preferDatagram = true)
+                val relRes = peripherals.releaseAll()
+                assertTrue(relRes.getBoolean("ok"))
+                assertTrue(releaseAllSeen)
+
+                val deadline = System.currentTimeMillis() + 1500L
+                while (receivedHid.size < 2 && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(10)
+                }
+                assertEquals(2, receivedHid.size)
+                assertEquals(12, receivedHid[0].dx)
+                assertEquals(-8, receivedHid[0].dy)
+                assertEquals(0x03, receivedHid[1].gamepadButtons)
+            }
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun stunProbeClientDecodesXorMappedAddressAndRedactsIp() {
+        val txnId = ByteArray(12) { (it + 1).toByte() }
+        val encoded = org.valgorithms.rigmesh.wan.StunProbeClient.encodeXorBindingResponse(
+            txnId,
+            byteArrayOf(203.toByte(), 0, 113, 42),
+            45820,
+        )
+        val decoded = org.valgorithms.rigmesh.wan.StunProbeClient.decodeBindingResponse(encoded, txnId)
+        assertTrue(decoded.reachable)
+        assertEquals(PrivacySanitizer.REDACTED, decoded.mappedAddress)
+        assertEquals(45820, decoded.mappedPort)
+
+        val same = decoded.copy(mappedPort = 45820)
+        val diff = decoded.copy(mappedPort = 51000)
+        assertFalse(org.valgorithms.rigmesh.wan.StunProbeClient.isSymmetricNat(decoded, same))
+        assertTrue(org.valgorithms.rigmesh.wan.StunProbeClient.isSymmetricNat(decoded, diff))
+    }
 }
