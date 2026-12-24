@@ -234,25 +234,52 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnUpdate.setOnClickListener {
-            tvUpdate.text = "Checking GitHub Releases..."
-            Thread {
-                val check = try {
-                    GitHubApkUpdater.checkLatest(installedVersion)
-                } catch (e: Exception) {
-                    runOnUiThread {
-                        tvUpdate.text = "Update check unavailable: ${e.message ?: "offline"}"
-                    }
-                    return@Thread
-                }
-                runOnUiThread {
-                    tvUpdate.text = check.message
-                    val rel = check.release
-                    if (check.updateAvailable && rel != null && !rel.apkUrl.isNullOrBlank() && !rel.sha256.isNullOrBlank()) {
-                        promptInstallUpdate(rel, tvUpdate)
-                    }
-                }
-            }.start()
+            checkForUpdates(installedVersion, tvUpdate, silentIfUpToDate = false)
         }
+
+        checkForUpdates(installedVersion, tvUpdate, silentIfUpToDate = true)
+    }
+
+    private fun checkForUpdates(installedVersion: String, tvUpdate: TextView, silentIfUpToDate: Boolean) {
+        if (!silentIfUpToDate) {
+            tvUpdate.text = "Checking GitHub Releases..."
+        }
+        Thread {
+            val check = try {
+                GitHubApkUpdater.checkLatest(installedVersion)
+            } catch (e: Exception) {
+                if (!silentIfUpToDate) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            tvUpdate.text = "Update check unavailable: ${e.message ?: "offline"}"
+                        }
+                    }
+                }
+                return@Thread
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) {
+                    return@runOnUiThread
+                }
+                val rel = check.release
+                val hasInstallableAsset = check.updateAvailable
+                    && rel != null
+                    && !rel.apkName.isNullOrBlank()
+                    && !rel.apkName.contains("-unsigned", ignoreCase = true)
+                    && !rel.apkUrl.isNullOrBlank()
+                    && !rel.sha256.isNullOrBlank()
+                if (hasInstallableAsset && rel != null) {
+                    tvUpdate.text = check.message
+                    promptInstallUpdate(rel, tvUpdate)
+                } else if (!silentIfUpToDate) {
+                    tvUpdate.text = if (check.updateAvailable && rel?.apkName.isNullOrBlank()) {
+                        "Update ${check.latestVersion} found, but no signed installable APK is published yet."
+                    } else {
+                        check.message
+                    }
+                }
+            }
+        }.start()
     }
 
     private fun disconnectRemoteSession() {

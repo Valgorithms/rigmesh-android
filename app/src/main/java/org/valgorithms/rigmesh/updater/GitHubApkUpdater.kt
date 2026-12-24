@@ -145,7 +145,11 @@ object GitHubApkUpdater {
         )
     }
 
-    fun selectPreferredApkAsset(assets: JSONArray, preferDebug: Boolean = false): Pair<String, String>? {
+    fun selectPreferredApkAsset(
+        assets: JSONArray,
+        preferDebug: Boolean = false,
+        allowUnsigned: Boolean = false,
+    ): Pair<String, String>? {
         val apks = mutableListOf<Pair<String, String>>()
         for (i in 0 until assets.length()) {
             val asset = assets.getJSONObject(i)
@@ -161,16 +165,17 @@ object GitHubApkUpdater {
             !name.contains("-unsigned", ignoreCase = true) && !name.contains("-debug", ignoreCase = true)
         }
         val unsignedRelease = apks.firstOrNull { (name, _) ->
-            name.contains("-release-unsigned", ignoreCase = true)
+            name.contains("-release-unsigned", ignoreCase = true) || name.contains("-unsigned", ignoreCase = true)
         }
         val debugApk = apks.firstOrNull { (name, _) ->
             name.contains("-debug", ignoreCase = true)
         }
 
+        val unsignedFallback = if (allowUnsigned) unsignedRelease else null
         return if (preferDebug) {
-            debugApk ?: signedRelease ?: unsignedRelease ?: apks.first()
+            debugApk ?: signedRelease ?: unsignedFallback
         } else {
-            signedRelease ?: unsignedRelease ?: debugApk ?: apks.first()
+            signedRelease ?: debugApk ?: unsignedFallback
         }
     }
 
@@ -183,6 +188,9 @@ object GitHubApkUpdater {
         val apkUrl = release.apkUrl?.trim().orEmpty()
         val expectedSha = release.sha256?.trim().orEmpty()
         require(apkUrl.isNotEmpty() && apkName.isNotEmpty()) { "Release has no downloadable APK asset." }
+        require(!apkName.contains("-unsigned", ignoreCase = true)) {
+            "Refusing to download unsigned APK '$apkName'; Android cannot install unsigned packages."
+        }
         require(!expectedSha.isEmpty()) { "Missing required SHA-256 checksum for APK update." }
         require(File(apkName).name == apkName && apkName != "." && apkName != "..") {
             "Release APK name contains invalid path segments."
