@@ -169,12 +169,40 @@
                 <TextView
                     android:id="@+id/viewTouchpad"
                     android:layout_width="match_parent"
-                    android:layout_height="120dp"
+                    android:layout_height="180dp"
                     android:layout_marginTop="8dp"
                     android:background="#1E293B"
+                    android:clickable="true"
+                    android:focusable="true"
                     android:gravity="center"
+                    android:padding="12dp"
                     android:text="Remote Touchpad (inactive until connected)"
                     android:textColor="#E2E8F0" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/btnMouseLeft"
+                        style="?attr/materialButtonOutlinedStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="4dp"
+                        android:layout_weight="1"
+                        android:text="Left Click" />
+
+                    <Button
+                        android:id="@+id/btnMouseRight"
+                        style="?attr/materialButtonOutlinedStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="4dp"
+                        android:layout_weight="1"
+                        android:text="Right Click" />
+                </LinearLayout>
 
                 <Button
                     android:id="@+id/btnPanicRelease"

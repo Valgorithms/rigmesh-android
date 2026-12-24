@@ -31,6 +31,9 @@ class PeripheralRemoteClient(
                 .put("idle_timeout_seconds", idleTimeoutSeconds)
                 .put("request_focus_lock", requestFocusLock),
         )
+        if (reply.header.has("error") || !reply.header.optBoolean("ok", true)) {
+            throw SecurityException(reply.header.optString("error", "Peripheral request rejected."))
+        }
         return reply.header.optJSONObject("lease") ?: JSONObject()
     }
 
@@ -58,9 +61,21 @@ class PeripheralRemoteClient(
         return sendRpc("peripheral_event", header).header
     }
 
-    fun releaseAll(): JSONObject = sendRpc("peripheral_release_all").header
+    fun releaseAll(): JSONObject {
+        val reply = sendRpc("peripheral_release_all")
+        if (reply.header.has("error") || !reply.header.optBoolean("ok", true)) {
+            throw SecurityException(reply.header.optString("error", "Peripheral request rejected."))
+        }
+        return reply.header
+    }
 
-    fun status(): JSONObject = sendRpc("peripheral_status").header
+    fun status(): JSONObject {
+        val reply = sendRpc("peripheral_status")
+        if (reply.header.has("error") || !reply.header.optBoolean("ok", true)) {
+            throw SecurityException(reply.header.optString("error", "Peripheral request rejected."))
+        }
+        return reply.header
+    }
 
     private fun sendRpc(op: String, extraHeader: JSONObject = JSONObject()): Frame {
         if (udpClient != null) {

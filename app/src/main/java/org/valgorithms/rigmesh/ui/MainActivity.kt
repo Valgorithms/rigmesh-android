@@ -37,13 +37,19 @@ import org.valgorithms.rigmesh.wan.LanPairingClient
 import org.valgorithms.rigmesh.wan.LanPairingCrypto
 import org.valgorithms.rigmesh.wan.WanInviteClient
 import java.io.File
-import kotlin.math.roundToInt
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.hypot
 
 class MainActivity : AppCompatActivity() {
     private var activeUdpClient: AndroidUdpTransportClient? = null
     private var activePeripheralClient: PeripheralRemoteClient? = null
     private var activeStreamClient: StreamReceiverClient? = null
     private var activeStreamSessionId: String? = null
+    private var hostHidLive: Boolean = false
+    private var hostHidDriver: String = ""
+    private val sentHidEvents = AtomicLong(0L)
+    private val hidSendExecutor = Executors.newSingleThreadExecutor()
     private val inputMapper = TouchGamepadMapper()
 
     @SuppressLint("ClickableViewAccessibility")
@@ -67,6 +73,8 @@ class MainActivity : AppCompatActivity() {
         val btnConnectStream = findViewById<Button>(R.id.btnConnectStream)
         val btnPanicRelease = findViewById<Button>(R.id.btnPanicRelease)
         val viewTouchpad = findViewById<TextView>(R.id.viewTouchpad)
+        val btnMouseLeft = findViewById<Button>(R.id.btnMouseLeft)
+        val btnMouseRight = findViewById<Button>(R.id.btnMouseRight)
         val btnUpdate = findViewById<Button>(R.id.btnCheckUpdate)
 
         val installedVersion = try {
@@ -246,23 +254,29 @@ class MainActivity : AppCompatActivity() {
         btnConnectStream.setOnClickListener {
             val target = etHost.text?.toString()?.trim().orEmpty()
             if (target.isEmpty() || !target.contains(':')) {
-                tvStream.text = "Enter a paired host:port before connecting."
+                val msg = "Enter a paired host:port before connecting."
+                tvStream.text = msg
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             val currentTrust = store.loadTrustStore()
             if (currentTrust.allPeers().isEmpty()) {
-                tvStream.text = "Import a WAN invite or pair before connecting."
+                val msg = "Import a WAN invite or pair before connecting."
+                tvStream.text = msg
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             val host = target.substringBeforeLast(':')
             val port = target.substringAfterLast(':').toIntOrNull()
             if (port == null || port !in 1..65535) {
-                tvStream.text = "Invalid port in $target."
+                val msg = "Invalid port in $target."
+                tvStream.text = msg
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             tvStream.text = "Connecting encrypted UDP stream & input..."
             Thread {
-                val msg = try {
+                val outcome = try {
                     disconnectRemoteSession()
                     val udp = AndroidUdpTransportClient(host, port, identity, currentTrust)
                     val rttMs = udp.probeRttMs()
@@ -272,50 +286,175 @@ class MainActivity : AppCompatActivity() {
                     val session = stream.openSession("desktop")
                     val sessionId = session.optString("session_id", "")
                     peripherals.acquireLease(listOf("input_pointer", "input_gamepad"))
+                    val hidStatus = peripherals.status()
+                    val driver = hidStatus.optString("driver", "unknown")
+                    val isLive = driver == "native-hid-bridge"
+                    sentHidEvents.set(0L)
+                    hostHidLive = isLive
+                    hostHidDriver = driver
                     activeUdpClient = udp
                     activeStreamClient = stream
                     activePeripheralClient = peripherals
                     activeStreamSessionId = sessionId.takeIf { it.isNotEmpty() }
+                    val modeText = if (isLive) "LIVE" else "DRY-RUN: $driver"
                     runOnUiThread {
-                        viewTouchpad.text = "Remote Touchpad ACTIVE (drag to move pointer)"
+                        viewTouchpad.text = if (isLive) {
+                            "Remote Touchpad LIVE\nDrag to move • Tap to click"
+                        } else {
+                            "Touchpad Connected (HOST DRY-RUN: $driver)\nRestart PC with -LiveHid to move cursor"
+                        }
                     }
-                    "Connected (UDP RTT ${"%.1f".format(rttMs)} ms, session=${sessionId.take(10)})"
+                    Result.success("Connected (UDP RTT ${"%.1f".format(rttMs)} ms, HID=$modeText, session=${sessionId.take(10)})")
                 } catch (e: Exception) {
-                    "Stream connect failed: ${e.message ?: "error"}"
+                    Result.failure(e)
                 }
-                runOnUiThread { tvStream.text = msg }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    outcome.onSuccess { msg ->
+                        tvStream.text = msg
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        val msg = "Stream connect failed: ${err.message ?: "error"}"
+                        tvStream.text = msg
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    }
+                }
             }.start()
+        }
+
+        fun updateTouchpadLabel(count: Long) {
+            runOnUiThread {
+                if (isFinishing || isDestroyed || activePeripheralClient == null) return@runOnUiThread
+                viewTouchpad.text = if (hostHidLive) {
+                    "Remote Touchpad LIVE ($count events sent)\nDrag to move • Tap to click"
+                } else {
+                    "Touchpad Connected (HOST DRY-RUN: $hostHidDriver)\n$count events sent • Restart PC with -LiveHid"
+                }
+            }
         }
 
         var lastX = 0f
         var lastY = 0f
-        viewTouchpad.setOnTouchListener { _, ev ->
-            val peripherals = activePeripheralClient ?: return@setOnTouchListener false
+        var remX = 0f
+        var remY = 0f
+        var movedTotal = 0f
+        var downTimeMs = 0L
+        viewTouchpad.setOnTouchListener { v, ev ->
+            val peripherals = activePeripheralClient
+            if (peripherals == null) {
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                    Toast.makeText(this, "Tap 'Connect Stream & Input' first.", Toast.LENGTH_SHORT).show()
+                }
+                return@setOnTouchListener false
+            }
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
                     lastX = ev.x
                     lastY = ev.y
+                    remX = 0f
+                    remY = 0f
+                    movedTotal = 0f
+                    downTimeMs = ev.eventTime
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = (ev.x - lastX).roundToInt()
-                    val dy = (ev.y - lastY).roundToInt()
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                    val stepX = ev.x - lastX
+                    val stepY = ev.y - lastY
                     lastX = ev.x
                     lastY = ev.y
+                    movedTotal += hypot(stepX.toDouble(), stepY.toDouble()).toFloat()
+                    remX += stepX
+                    remY += stepY
+                    val dx = remX.toInt()
+                    val dy = remY.toInt()
+                    remX -= dx
+                    remY -= dy
                     if (dx != 0 || dy != 0) {
                         val hid = inputMapper.pointerMoveRel(dx, dy)
-                        Thread {
+                        val count = sentHidEvents.incrementAndGet()
+                        hidSendExecutor.execute {
                             try {
                                 peripherals.sendEvent(hid, preferDatagram = true)
                             } catch (_: Exception) {
                             }
-                        }.start()
+                        }
+                        if (count == 1L || count % 10L == 0L) {
+                            updateTouchpadLabel(count)
+                        }
                     }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+                    if (movedTotal < 18f && (ev.eventTime - downTimeMs) < 260L) {
+                        val down = inputMapper.pointerButton(0, true)
+                        val up = inputMapper.pointerButton(0, false)
+                        val count = sentHidEvents.addAndGet(2L)
+                        hidSendExecutor.execute {
+                            try {
+                                peripherals.sendEvent(down, preferDatagram = true)
+                                peripherals.sendEvent(up, preferDatagram = true)
+                            } catch (_: Exception) {
+                            }
+                        }
+                        updateTouchpadLabel(count)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
                     true
                 }
                 else -> false
             }
         }
+
+        fun bindMouseButton(button: Button, code: Int) {
+            button.setOnTouchListener { v, ev ->
+                val peripherals = activePeripheralClient
+                if (peripherals == null) {
+                    if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                        Toast.makeText(this, "Tap 'Connect Stream & Input' first.", Toast.LENGTH_SHORT).show()
+                    }
+                    return@setOnTouchListener false
+                }
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                        v.isPressed = true
+                        val down = inputMapper.pointerButton(code, true)
+                        val count = sentHidEvents.incrementAndGet()
+                        hidSendExecutor.execute {
+                            try {
+                                peripherals.sendEvent(down, preferDatagram = true)
+                            } catch (_: Exception) {
+                            }
+                        }
+                        updateTouchpadLabel(count)
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                        v.isPressed = false
+                        val up = inputMapper.pointerButton(code, false)
+                        val count = sentHidEvents.incrementAndGet()
+                        hidSendExecutor.execute {
+                            try {
+                                peripherals.sendEvent(up, preferDatagram = true)
+                            } catch (_: Exception) {
+                            }
+                        }
+                        updateTouchpadLabel(count)
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+        bindMouseButton(btnMouseLeft, 0)
+        bindMouseButton(btnMouseRight, 1)
 
         btnPanicRelease.setOnClickListener {
             tvStream.text = "Sending release-all and closing remote session..."
@@ -633,6 +772,9 @@ class MainActivity : AppCompatActivity() {
         activeStreamClient = null
         activeStreamSessionId = null
         activeUdpClient = null
+        hostHidLive = false
+        hostHidDriver = ""
+        sentHidEvents.set(0L)
         try {
             peripherals?.releaseAll()
         } catch (_: Exception) {
@@ -649,6 +791,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         disconnectRemoteSession()
+        hidSendExecutor.shutdownNow()
         super.onDestroy()
     }
 
