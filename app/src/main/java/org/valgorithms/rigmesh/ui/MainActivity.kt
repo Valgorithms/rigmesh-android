@@ -5,9 +5,13 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.media.MediaFormat
 import android.os.Bundle
 import android.text.InputType
 import android.view.MotionEvent
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
@@ -27,6 +31,9 @@ import org.valgorithms.rigmesh.policy.MobileSharePolicy
 import org.valgorithms.rigmesh.security.PairingManager
 import org.valgorithms.rigmesh.security.PersistentNodeStore
 import org.valgorithms.rigmesh.service.RigmeshNodeService
+import org.valgorithms.rigmesh.stream.HardwareVideoDecoder
+import org.valgorithms.rigmesh.stream.MediaTrack
+import org.valgorithms.rigmesh.stream.ReceiverFeedbackStats
 import org.valgorithms.rigmesh.stream.StreamReceiverClient
 import org.valgorithms.rigmesh.updater.ApkReleaseInfo
 import org.valgorithms.rigmesh.updater.GitHubApkUpdater
@@ -38,18 +45,27 @@ import org.valgorithms.rigmesh.wan.LanPairingCrypto
 import org.valgorithms.rigmesh.wan.WanInviteClient
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.hypot
 
 class MainActivity : AppCompatActivity() {
-    private var activeUdpClient: AndroidUdpTransportClient? = null
-    private var activePeripheralClient: PeripheralRemoteClient? = null
-    private var activeStreamClient: StreamReceiverClient? = null
-    private var activeStreamSessionId: String? = null
-    private var hostHidLive: Boolean = false
-    private var hostHidDriver: String = ""
+    @Volatile private var activeUdpClient: AndroidUdpTransportClient? = null
+    @Volatile private var activePeripheralClient: PeripheralRemoteClient? = null
+    @Volatile private var activeStreamClient: StreamReceiverClient? = null
+    @Volatile private var activeStreamSessionId: String? = null
+    @Volatile private var activeSurface: Surface? = null
+    @Volatile private var videoDecoder: HardwareVideoDecoder? = null
+    @Volatile private var videoWidth: Int = 1280
+    @Volatile private var videoHeight: Int = 720
+    @Volatile private var hostHidLive: Boolean = false
+    @Volatile private var hostHidDriver: String = ""
+    private var feedbackFuture: ScheduledFuture<*>? = null
     private val sentHidEvents = AtomicLong(0L)
+    private val decodedVideoFrames = AtomicLong(0L)
     private val hidSendExecutor = Executors.newSingleThreadExecutor()
+    private val feedbackExecutor = Executors.newSingleThreadScheduledExecutor()
     private val inputMapper = TouchGamepadMapper()
 
     @SuppressLint("ClickableViewAccessibility")
@@ -71,6 +87,8 @@ class MainActivity : AppCompatActivity() {
         val btnOffload = findViewById<Button>(R.id.btnOffloadTest)
         val btnRedeemInvite = findViewById<Button>(R.id.btnRedeemInvite)
         val btnConnectStream = findViewById<Button>(R.id.btnConnectStream)
+        val surfaceStreamVideo = findViewById<SurfaceView>(R.id.surfaceStreamVideo)
+        val tvVideoStats = findViewById<TextView>(R.id.tvVideoStats)
         val btnPanicRelease = findViewById<Button>(R.id.btnPanicRelease)
         val viewTouchpad = findViewById<TextView>(R.id.viewTouchpad)
         val btnMouseLeft = findViewById<Button>(R.id.btnMouseLeft)
@@ -251,6 +269,42 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        fun attachVideoDecoderIfReady(surface: Surface?, width: Int, height: Int, codecMime: String = MediaFormat.MIMETYPE_VIDEO_AVC) {
+            videoDecoder?.release()
+            videoDecoder = null
+            if (surface == null) return
+            videoWidth = width
+            videoHeight = height
+            videoDecoder = HardwareVideoDecoder(
+                surface = surface,
+                codecMime = codecMime,
+                initialWidth = width,
+                initialHeight = height,
+                onFormatChanged = { w, h ->
+                    videoWidth = w
+                    videoHeight = h
+                },
+            )
+        }
+
+        surfaceStreamVideo.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                activeSurface = holder.surface
+                if (activeStreamClient != null && videoDecoder == null) {
+                    attachVideoDecoderIfReady(holder.surface, videoWidth, videoHeight)
+                }
+            }
+
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+            }
+
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                activeSurface = null
+                videoDecoder?.release()
+                videoDecoder = null
+            }
+        })
+
         btnConnectStream.setOnClickListener {
             val target = etHost.text?.toString()?.trim().orEmpty()
             if (target.isEmpty() || !target.contains(':')) {
@@ -275,6 +329,7 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             tvStream.text = "Connecting encrypted UDP stream & input..."
+            tvVideoStats.text = "Connecting live video stream..."
             Thread {
                 val outcome = try {
                     disconnectRemoteSession()
@@ -283,23 +338,92 @@ class MainActivity : AppCompatActivity() {
                     udp.connect()
                     val stream = StreamReceiverClient(udpClient = udp)
                     val peripherals = PeripheralRemoteClient(udpClient = udp)
-                    val session = stream.openSession("desktop")
+                    val requestedProfile = JSONObject()
+                        .put("width", 1280)
+                        .put("height", 720)
+                        .put("fps", 30)
+                        .put("bitrate_kbps", 4000)
+                        .put("video_codec", "h264")
+                    val session = stream.openSession("desktop", requestedProfile)
                     val sessionId = session.optString("session_id", "")
+                    val sessProfile = session.optJSONObject("profile")
+                    val width = sessProfile?.optInt("width", 1280) ?: 1280
+                    val height = sessProfile?.optInt("height", 720) ?: 720
+                    val mime = if (sessProfile?.optString("video_codec", "h264") == "h265") {
+                        MediaFormat.MIMETYPE_VIDEO_HEVC
+                    } else {
+                        MediaFormat.MIMETYPE_VIDEO_AVC
+                    }
                     peripherals.acquireLease(listOf("input_pointer", "input_gamepad"))
                     val hidStatus = peripherals.status()
                     val driver = hidStatus.optString("driver", "unknown")
                     val isLive = driver == "native-hid-bridge"
+
                     sentHidEvents.set(0L)
+                    decodedVideoFrames.set(0L)
                     hostHidLive = isLive
                     hostHidDriver = driver
+                    videoWidth = width
+                    videoHeight = height
                     activeUdpClient = udp
                     activeStreamClient = stream
                     activePeripheralClient = peripherals
                     activeStreamSessionId = sessionId.takeIf { it.isNotEmpty() }
+
+                    attachVideoDecoderIfReady(activeSurface, width, height, mime)
+                    var fpsWindowStartMs = System.currentTimeMillis()
+                    var fpsWindowFrames = 0
+                    stream.onFrame { frame ->
+                        if (frame.track != MediaTrack.VIDEO) return@onFrame
+                        if (stream.reassembler.needsIdrRecovery()) {
+                            videoDecoder?.requestKeyframeWait()
+                        }
+                        videoDecoder?.decodeFrame(frame)
+                        val total = decodedVideoFrames.incrementAndGet()
+                        fpsWindowFrames++
+                        if (total == 1L || fpsWindowFrames >= 15) {
+                            val now = System.currentTimeMillis()
+                            val elapsedSec = ((now - fpsWindowStartMs).coerceAtLeast(1L)) / 1000.0
+                            val fps = fpsWindowFrames / elapsedSec
+                            fpsWindowStartMs = now
+                            fpsWindowFrames = 0
+                            val dropped = stream.reassembler.droppedVideoFrames()
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed || activeStreamClient == null) return@runOnUiThread
+                                tvVideoStats.text = "LIVE ${videoWidth}x${videoHeight} • ${"%.0f".format(fps)} fps • $total frames (drop=$dropped)"
+                            }
+                        }
+                    }
+
+                    udp.startBackgroundReceiver()
+
+                    if (sessionId.isNotEmpty()) {
+                        feedbackFuture = feedbackExecutor.scheduleAtFixedRate({
+                            val activeStream = activeStreamClient ?: return@scheduleAtFixedRate
+                            val activeSid = activeStreamSessionId ?: return@scheduleAtFixedRate
+                            try {
+                                val needsIdr = activeStream.reassembler.consumeIdrRecoveryFlag()
+                                val lossRatio = if (needsIdr) 0.05 else 0.0
+                                activeStream.sendFeedback(
+                                    ReceiverFeedbackStats(
+                                        sessionId = activeSid,
+                                        rttMs = rttMs,
+                                        lossRatio = lossRatio,
+                                        jitterMs = 0.0,
+                                        decodeQueueDepth = 0,
+                                        requestIdr = needsIdr,
+                                    )
+                                )
+                            } catch (_: Exception) {
+                            }
+                        }, 2L, 2L, TimeUnit.SECONDS)
+                    }
+
                     val modeText = if (isLive) "LIVE" else "DRY-RUN: $driver"
                     runOnUiThread {
+                        tvVideoStats.text = "Waiting for keyframe (${width}x${height})..."
                         viewTouchpad.text = if (isLive) {
-                            "Remote Touchpad LIVE\nDrag to move • Tap to click"
+                            "Remote Touchpad LIVE\nDrag video or pad • Tap to click"
                         } else {
                             "Touchpad Connected (HOST DRY-RUN: $driver)\nRestart PC with -LiveHid to move cursor"
                         }
@@ -314,6 +438,7 @@ class MainActivity : AppCompatActivity() {
                         tvStream.text = msg
                         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                     }.onFailure { err ->
+                        tvVideoStats.text = "Video idle — connect failed"
                         val msg = "Stream connect failed: ${err.message ?: "error"}"
                         tvStream.text = msg
                         Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
@@ -326,90 +451,94 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 if (isFinishing || isDestroyed || activePeripheralClient == null) return@runOnUiThread
                 viewTouchpad.text = if (hostHidLive) {
-                    "Remote Touchpad LIVE ($count events sent)\nDrag to move • Tap to click"
+                    "Remote Touchpad LIVE ($count events sent)\nDrag video or pad • Tap to click"
                 } else {
                     "Touchpad Connected (HOST DRY-RUN: $hostHidDriver)\n$count events sent • Restart PC with -LiveHid"
                 }
             }
         }
 
-        var lastX = 0f
-        var lastY = 0f
-        var remX = 0f
-        var remY = 0f
-        var movedTotal = 0f
-        var downTimeMs = 0L
-        viewTouchpad.setOnTouchListener { v, ev ->
-            val peripherals = activePeripheralClient
-            if (peripherals == null) {
-                if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
-                    Toast.makeText(this, "Tap 'Connect Stream & Input' first.", Toast.LENGTH_SHORT).show()
+        fun attachTouchpadListener(targetView: View) {
+            var lastX = 0f
+            var lastY = 0f
+            var remX = 0f
+            var remY = 0f
+            var movedTotal = 0f
+            var downTimeMs = 0L
+            targetView.setOnTouchListener { v, ev ->
+                val peripherals = activePeripheralClient
+                if (peripherals == null) {
+                    if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                        Toast.makeText(this, "Tap 'Connect Stream & Input' first.", Toast.LENGTH_SHORT).show()
+                    }
+                    return@setOnTouchListener false
                 }
-                return@setOnTouchListener false
-            }
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    v.parent?.requestDisallowInterceptTouchEvent(true)
-                    lastX = ev.x
-                    lastY = ev.y
-                    remX = 0f
-                    remY = 0f
-                    movedTotal = 0f
-                    downTimeMs = ev.eventTime
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    v.parent?.requestDisallowInterceptTouchEvent(true)
-                    val stepX = ev.x - lastX
-                    val stepY = ev.y - lastY
-                    lastX = ev.x
-                    lastY = ev.y
-                    movedTotal += hypot(stepX.toDouble(), stepY.toDouble()).toFloat()
-                    remX += stepX
-                    remY += stepY
-                    val dx = remX.toInt()
-                    val dy = remY.toInt()
-                    remX -= dx
-                    remY -= dy
-                    if (dx != 0 || dy != 0) {
-                        val hid = inputMapper.pointerMoveRel(dx, dy)
-                        val count = sentHidEvents.incrementAndGet()
-                        hidSendExecutor.execute {
-                            try {
-                                peripherals.sendEvent(hid, preferDatagram = true)
-                            } catch (_: Exception) {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                        lastX = ev.x
+                        lastY = ev.y
+                        remX = 0f
+                        remY = 0f
+                        movedTotal = 0f
+                        downTimeMs = ev.eventTime
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                        val stepX = ev.x - lastX
+                        val stepY = ev.y - lastY
+                        lastX = ev.x
+                        lastY = ev.y
+                        movedTotal += hypot(stepX.toDouble(), stepY.toDouble()).toFloat()
+                        remX += stepX
+                        remY += stepY
+                        val dx = remX.toInt()
+                        val dy = remY.toInt()
+                        remX -= dx
+                        remY -= dy
+                        if (dx != 0 || dy != 0) {
+                            val hid = inputMapper.pointerMoveRel(dx, dy)
+                            val count = sentHidEvents.incrementAndGet()
+                            hidSendExecutor.execute {
+                                try {
+                                    peripherals.sendEvent(hid, preferDatagram = true)
+                                } catch (_: Exception) {
+                                }
+                            }
+                            if (count == 1L || count % 10L == 0L) {
+                                updateTouchpadLabel(count)
                             }
                         }
-                        if (count == 1L || count % 10L == 0L) {
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                        if (movedTotal < 18f && (ev.eventTime - downTimeMs) < 260L) {
+                            val down = inputMapper.pointerButton(0, true)
+                            val up = inputMapper.pointerButton(0, false)
+                            val count = sentHidEvents.addAndGet(2L)
+                            hidSendExecutor.execute {
+                                try {
+                                    peripherals.sendEvent(down, preferDatagram = true)
+                                    peripherals.sendEvent(up, preferDatagram = true)
+                                } catch (_: Exception) {
+                                }
+                            }
                             updateTouchpadLabel(count)
                         }
+                        true
                     }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    v.parent?.requestDisallowInterceptTouchEvent(false)
-                    if (movedTotal < 18f && (ev.eventTime - downTimeMs) < 260L) {
-                        val down = inputMapper.pointerButton(0, true)
-                        val up = inputMapper.pointerButton(0, false)
-                        val count = sentHidEvents.addAndGet(2L)
-                        hidSendExecutor.execute {
-                            try {
-                                peripherals.sendEvent(down, preferDatagram = true)
-                                peripherals.sendEvent(up, preferDatagram = true)
-                            } catch (_: Exception) {
-                            }
-                        }
-                        updateTouchpadLabel(count)
+                    MotionEvent.ACTION_CANCEL -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                        true
                     }
-                    true
+                    else -> false
                 }
-                MotionEvent.ACTION_CANCEL -> {
-                    v.parent?.requestDisallowInterceptTouchEvent(false)
-                    true
-                }
-                else -> false
             }
         }
+        attachTouchpadListener(viewTouchpad)
+        attachTouchpadListener(surfaceStreamVideo)
 
         fun bindMouseButton(button: Button, code: Int) {
             button.setOnTouchListener { v, ev ->
@@ -458,6 +587,7 @@ class MainActivity : AppCompatActivity() {
 
         btnPanicRelease.setOnClickListener {
             tvStream.text = "Sending release-all and closing remote session..."
+            tvVideoStats.text = "Video idle — tap Connect Stream & Input"
             viewTouchpad.text = "Remote Touchpad (inactive until connected)"
             Thread {
                 disconnectRemoteSession()
@@ -764,6 +894,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun disconnectRemoteSession() {
+        feedbackFuture?.cancel(true)
+        feedbackFuture = null
+        val decoder = videoDecoder
+        videoDecoder = null
+        decoder?.release()
         val peripherals = activePeripheralClient
         val stream = activeStreamClient
         val sessionId = activeStreamSessionId
@@ -775,6 +910,7 @@ class MainActivity : AppCompatActivity() {
         hostHidLive = false
         hostHidDriver = ""
         sentHidEvents.set(0L)
+        decodedVideoFrames.set(0L)
         try {
             peripherals?.releaseAll()
         } catch (_: Exception) {
@@ -792,6 +928,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         disconnectRemoteSession()
         hidSendExecutor.shutdownNow()
+        feedbackExecutor.shutdownNow()
         super.onDestroy()
     }
 

@@ -176,6 +176,8 @@ class SecureSession(
     private val rxDirTag: String,
     private val allowOutOfOrderWindow: Boolean = false,
 ) {
+    private val txLock = Any()
+    private val rxLock = Any()
     private var sendSeq: Long = 0L
     private var recvSeq: Long = 0L
     private var replayWindowBits: Long = 0L
@@ -185,18 +187,16 @@ class SecureSession(
         require(txSalt.size == 16 && rxSalt.size == 16) { "Invalid AEAD nonce salt length." }
     }
 
-    @Synchronized
-    fun encrypt(plaintext: ByteArray): ByteArray {
+    fun encrypt(plaintext: ByteArray): ByteArray = synchronized(txLock) {
         sendSeq += 1L
         val seqBytes = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(sendSeq).array()
         val nonce = txSalt + seqBytes
         val ad = txDirTag.toByteArray(StandardCharsets.US_ASCII) + seqBytes
         val ct = XChaCha20Poly1305.encrypt(plaintext, ad, nonce, txKey)
-        return seqBytes + ct
+        seqBytes + ct
     }
 
-    @Synchronized
-    fun decrypt(packet: ByteArray): ByteArray {
+    fun decrypt(packet: ByteArray): ByteArray = synchronized(rxLock) {
         if (packet.size < 8 + 16) {
             throw SecurityException("Encrypted packet too short.")
         }
@@ -232,7 +232,7 @@ class SecureSession(
             val delta = (recvSeq - seq).toInt()
             replayWindowBits = replayWindowBits or (1L shl delta)
         }
-        return plaintext
+        plaintext
     }
 }
 
