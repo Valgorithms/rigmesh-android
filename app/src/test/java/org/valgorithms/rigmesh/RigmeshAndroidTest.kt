@@ -277,7 +277,12 @@ class RigmeshAndroidTest {
         val noSigned = org.json.JSONArray()
             .put(JSONObject().put("name", "rigmesh-android-v0.2.0-debug.apk").put("browser_download_url", "https://example.invalid/debug.apk"))
             .put(JSONObject().put("name", "rigmesh-android-v0.2.0-release-unsigned.apk").put("browser_download_url", "https://example.invalid/unsigned.apk"))
-        assertEquals("rigmesh-android-v0.2.0-release-unsigned.apk", GitHubApkUpdater.selectPreferredApkAsset(noSigned)?.first)
+        assertEquals("rigmesh-android-v0.2.0-debug.apk", GitHubApkUpdater.selectPreferredApkAsset(noSigned)?.first)
+
+        val onlyUnsigned = org.json.JSONArray()
+            .put(JSONObject().put("name", "rigmesh-android-v0.2.0-release-unsigned.apk").put("browser_download_url", "https://example.invalid/unsigned.apk"))
+        assertEquals(null, GitHubApkUpdater.selectPreferredApkAsset(onlyUnsigned))
+        assertEquals("rigmesh-android-v0.2.0-release-unsigned.apk", GitHubApkUpdater.selectPreferredApkAsset(onlyUnsigned, allowUnsigned = true)?.first)
 
         val onlyDebug = org.json.JSONArray()
             .put(JSONObject().put("name", "rigmesh-android-v0.2.0-debug.apk").put("browser_download_url", "https://example.invalid/debug.apk"))
@@ -305,6 +310,15 @@ class RigmeshAndroidTest {
             assertTrue(verified.isFile)
             assertArrayEquals(payload, verified.readBytes())
             assertFalse(File(destDir, "rigmesh-android-v0.2.0-release.apk.part").exists())
+
+            val unsignedRel = goodRel.copy(apkName = "rigmesh-android-v0.2.0-release-unsigned.apk")
+            try {
+                GitHubApkUpdater.downloadAndVerifyApk(unsignedRel, destDir) { _, _ ->
+                    fail("Unsigned APK must be rejected before download")
+                }
+                fail("Expected IllegalArgumentException for unsigned APK")
+            } catch (_: IllegalArgumentException) {
+            }
 
             val badRel = goodRel.copy(apkName = "rigmesh-android-v0.2.0-bad.apk")
             try {

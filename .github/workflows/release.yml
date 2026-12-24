@@ -161,10 +161,25 @@ jobs:
           NEXT_TAG: ${{ steps.semver.outputs.next_tag }}
           VERSION: ${{ steps.semver.outputs.version }}
           VERSION_CODE: ${{ github.run_number }}
+          RIGMESH_ANDROID_KEYSTORE_B64: ${{ secrets.RIGMESH_ANDROID_KEYSTORE_B64 }}
+          RIGMESH_KEYSTORE_PASSWORD: ${{ secrets.RIGMESH_ANDROID_KEYSTORE_PASSWORD }}
+          RIGMESH_KEY_ALIAS: ${{ secrets.RIGMESH_ANDROID_KEY_ALIAS }}
+          RIGMESH_KEY_PASSWORD: ${{ secrets.RIGMESH_ANDROID_KEY_PASSWORD }}
         run: |
           if git rev-parse --verify "refs/tags/${NEXT_TAG}" >/dev/null 2>&1; then
             echo "Tag ${NEXT_TAG} already exists; skipping."
             exit 0
+          fi
+
+          if [ -n "${RIGMESH_ANDROID_KEYSTORE_B64}" ] && [ -n "${RIGMESH_KEYSTORE_PASSWORD}" ] && [ -n "${RIGMESH_KEY_ALIAS}" ] && [ -n "${RIGMESH_KEY_PASSWORD}" ]; then
+            KS_FILE="${RUNNER_TEMP}/rigmesh-release.keystore"
+            trap 'rm -f "${KS_FILE}"' EXIT
+            printf '%s' "${RIGMESH_ANDROID_KEYSTORE_B64}" | base64 --decode > "${KS_FILE}"
+            chmod 600 "${KS_FILE}"
+            export RIGMESH_KEYSTORE_FILE="${KS_FILE}"
+            echo "Signing release APK with persistent repository keystore."
+          else
+            echo "Persistent signing secrets not fully configured; building unsigned release APK."
           fi
 
           chmod +x gradlew
@@ -190,6 +205,7 @@ jobs:
           repo = os.environ["FULL_REPO"]
           tag = os.environ["NEXT_TAG"]
           sha = os.environ["GITHUB_SHA"]
+          signed_release = (dist / f"rigmesh-android-{tag}-release.apk").is_file()
           artifacts = []
 
           for p in sorted(dist.iterdir()):
@@ -207,6 +223,7 @@ jobs:
               "tag": tag,
               "version": tag.lstrip("v"),
               "commit": sha,
+              "signed_release": signed_release,
               "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "artifacts": artifacts,
           }
