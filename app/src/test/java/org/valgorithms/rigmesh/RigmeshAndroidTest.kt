@@ -749,4 +749,82 @@ class RigmeshAndroidTest {
         assertFalse(org.valgorithms.rigmesh.wan.StunProbeClient.isSymmetricNat(decoded, same))
         assertTrue(org.valgorithms.rigmesh.wan.StunProbeClient.isSymmetricNat(decoded, diff))
     }
+
+    @Test
+    fun workerServerServesCapabilityProfileAndEnforcesRunRequirements() {
+        val serverId = DeviceIdentity.generate()
+        val clientId = DeviceIdentity.generate()
+        var currentServerTrust = TrustStore()
+        val clientTrust = TrustStore().apply {
+            trust(TrustedPeer(serverId.peerId, serverId.publicKey, "android-server", setOf("observe", "compute")))
+        }
+        val snapshot = HardwareSnapshot(
+            cpuCores = 8,
+            abi = "arm64-v8a",
+            apiLevel = 35,
+            hasVulkan = true,
+            vulkanVersion = 4206592,
+            glesVersion = "3.2",
+            hasNnapi = true,
+            totalRamBytes = 8L * 1024L * 1024L * 1024L,
+            batteryPercent = 85,
+            isCharging = true,
+            thermalStatus = 0,
+            provenance = "simulated",
+        )
+        val server = AndroidWorkerServer(
+            identity = serverId,
+            trustStore = currentServerTrust,
+            inventoryProvider = { AndroidHardwareDiscovery.discoverFromSnapshot(snapshot) },
+            policyProvider = { MobileSharePolicy(listenerEnabled = true, allowOnBattery = true, minBatteryPercent = 25, wifiOnly = true) },
+            snapshotProvider = { snapshot },
+            trustStoreProvider = { currentServerTrust },
+        )
+        val port = server.start("127.0.0.1", 0)
+        try {
+            val client = AndroidPoolClient(clientId, clientTrust)
+            // Dynamically trust client without restarting server
+            currentServerTrust = TrustStore().apply {
+                trust(TrustedPeer(clientId.peerId, clientId.publicKey, "desktop-caller", setOf("observe", "compute")))
+            }
+
+            val capReply = client.request("127.0.0.1", port, "capabilities")
+            assertTrue(capReply.header.getBoolean("ok"))
+            val profile = capReply.header.getJSONObject("profile")
+            assertEquals("android", profile.getString("os_env"))
+            assertTrue(profile.getJSONArray("devices").length() >= 3)
+            val featureList = (0 until profile.getJSONArray("features").length())
+                .map { profile.getJSONArray("features").getString(it) }
+            assertTrue(featureList.contains("nnapi"))
+            assertTrue(featureList.contains("vulkan"))
+
+            val matchReq = JSONObject()
+                .put("required_os_envs", org.json.JSONArray(listOf("android")))
+                .put("required_features", org.json.JSONArray(listOf("nnapi")))
+            val okRun = client.request(
+                "127.0.0.1",
+                port,
+                "run",
+                extraHeader = JSONObject().put("workload_id", "npu.infer").put("capability_requirement", matchReq),
+                payload = "hello".toByteArray(StandardCharsets.UTF_8),
+            )
+            assertTrue(okRun.header.getBoolean("ok"))
+            assertEquals("android", okRun.header.getString("executed_on"))
+            assertEquals("android:hello", String(okRun.payload, StandardCharsets.UTF_8))
+
+            val missReq = JSONObject()
+                .put("required_features", org.json.JSONArray(listOf("av1_nvenc")))
+            val missRun = client.request(
+                "127.0.0.1",
+                port,
+                "run",
+                extraHeader = JSONObject().put("workload_id", "enc.av1").put("capability_requirement", missReq),
+                payload = "frame".toByteArray(StandardCharsets.UTF_8),
+            )
+            assertEquals("capability_unsupported", missRun.header.getString("error"))
+            assertTrue(missRun.header.getJSONArray("missing_requirements").length() > 0)
+        } finally {
+            server.stop()
+        }
+    }
 }

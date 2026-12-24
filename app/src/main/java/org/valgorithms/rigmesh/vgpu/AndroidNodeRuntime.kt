@@ -1,10 +1,12 @@
 package org.valgorithms.rigmesh.vgpu
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.valgorithms.rigmesh.hardware.HardwareSnapshot
 import org.valgorithms.rigmesh.policy.MobileSharePolicy
 import org.valgorithms.rigmesh.protocol.Frame
 import org.valgorithms.rigmesh.protocol.FrameCodec
+import org.valgorithms.rigmesh.protocol.PrivacySanitizer
 import org.valgorithms.rigmesh.security.DeviceIdentity
 import org.valgorithms.rigmesh.security.SecureSession
 import org.valgorithms.rigmesh.security.SessionHandshake
@@ -15,6 +17,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -36,6 +39,7 @@ class AndroidWorkerServer(
         MobileSharePolicy(listenerEnabled = true, allowOnBattery = true, wifiOnly = true)
     },
     private val snapshotProvider: () -> HardwareSnapshot = { defaultOkSnapshot },
+    private val trustStoreProvider: () -> TrustStore = { trustStore },
 ) {
     private val shadowResources = ConcurrentHashMap<String, ByteArray>()
     private var serverSocket: ServerSocket? = null
@@ -77,7 +81,7 @@ class AndroidWorkerServer(
             val output = sock.getOutputStream()
             val buf = ByteArrayOutputStream()
             val chunk = ByteArray(16384)
-            val handshake = SessionHandshake(identity, trustStore, isServer = true)
+            val handshake = SessionHandshake(identity, trustStoreProvider(), isServer = true)
             var session: SecureSession? = null
 
             try {
@@ -128,7 +132,35 @@ class AndroidWorkerServer(
         return when (op) {
             "ping" -> Frame(JSONObject().put("ok", true).put("pong", true))
             "inventory" -> Frame(JSONObject().put("ok", true).put("inventory", inventoryProvider()))
+            "capabilities" -> Frame(JSONObject().put("ok", true).put("profile", buildCapabilityProfile()))
             "pool_status" -> Frame(JSONObject().put("ok", true).put("pool", poolStatusProvider()))
+            "run" -> {
+                val guard = checkGuardrail()
+                if (guard != null) return guard
+                val req = inner.header.optJSONObject("capability_requirement")
+                if (req != null) {
+                    val profile = buildCapabilityProfile()
+                    val missing = missingRequirements(profile, req)
+                    if (missing.isNotEmpty()) {
+                        return Frame(
+                            JSONObject()
+                                .put("error", "capability_unsupported")
+                                .put("missing_requirements", JSONArray(missing))
+                        )
+                    }
+                }
+                val workloadId = inner.header.optString("workload_id", "default")
+                val outBytes = ("android:" + String(inner.payload, StandardCharsets.UTF_8))
+                    .toByteArray(StandardCharsets.UTF_8)
+                Frame(
+                    JSONObject()
+                        .put("ok", true)
+                        .put("executed_on", "android")
+                        .put("peer_id", identity.peerId)
+                        .put("workload_id", workloadId),
+                    outBytes,
+                )
+            }
             "sync_resource" -> {
                 val guard = checkGuardrail()
                 if (guard != null) return guard
@@ -171,6 +203,130 @@ class AndroidWorkerServer(
             }
             else -> Frame(JSONObject().put("ok", false).put("error", "unknown op: $op"))
         }
+    }
+
+    private fun buildCapabilityProfile(): JSONObject {
+        val snap = snapshotProvider()
+        val inv = inventoryProvider()
+        val devices = inv.optJSONArray("devices") ?: JSONArray()
+        val features = linkedSetOf("android")
+        if (snap.abi.isNotBlank() && snap.abi != "unknown") {
+            features.add(snap.abi.trim().lowercase())
+        }
+        if (snap.hasVulkan) {
+            features.add("vulkan")
+        }
+        if (snap.hasNnapi) {
+            features.add("nnapi")
+        }
+        if (!snap.glesVersion.isNullOrBlank()) {
+            features.add("gles")
+        }
+
+        val healthy = policyProvider().evaluateSharing(
+            batteryPercent = snap.batteryPercent,
+            isCharging = snap.isCharging,
+            thermalStatus = snap.thermalStatus,
+            onWifi = true,
+        ).allowed
+
+        val profile = JSONObject()
+            .put("peer_id", identity.peerId)
+            .put("label", "android-node")
+            .put("os_env", "android")
+            .put("devices", devices)
+            .put("features", JSONArray(features.toList()))
+            .put("offered_scopes", JSONArray(listOf("observe", "compute")))
+            .put("healthy", healthy)
+            .put("is_local", false)
+            .put("available_ram_bytes", snap.totalRamBytes ?: JSONObject.NULL)
+            .put("provenance", snap.provenance)
+        return PrivacySanitizer.sanitizeJson(profile)
+    }
+
+    private fun missingRequirements(profile: JSONObject, req: JSONObject): List<String> {
+        val missing = mutableListOf<String>()
+
+        val reqOsEnvs = req.optJSONArray("required_os_envs")
+        if (reqOsEnvs != null && reqOsEnvs.length() > 0) {
+            var osMatch = false
+            for (i in 0 until reqOsEnvs.length()) {
+                if (reqOsEnvs.optString(i).trim().equals("android", ignoreCase = true)) {
+                    osMatch = true
+                    break
+                }
+            }
+            if (!osMatch) {
+                missing.add("os_env:android")
+            }
+        }
+
+        val devices = profile.optJSONArray("devices") ?: JSONArray()
+        val reqVendors = req.optJSONArray("required_vendors")
+        if (reqVendors != null && reqVendors.length() > 0) {
+            var vendorMatch = false
+            for (i in 0 until reqVendors.length()) {
+                val target = reqVendors.optString(i).trim().lowercase()
+                if (target.isEmpty() || target == "android") {
+                    vendorMatch = true
+                    break
+                }
+                for (d in 0 until devices.length()) {
+                    val dev = devices.optJSONObject(d) ?: continue
+                    val vendor = dev.optString("vendor", "").lowercase()
+                    val name = dev.optString("name", "").lowercase()
+                    if (vendor.contains(target) || name.contains(target)) {
+                        vendorMatch = true
+                        break
+                    }
+                }
+                if (vendorMatch) break
+            }
+            if (!vendorMatch) {
+                missing.add("vendor")
+            }
+        }
+
+        val featureSet = mutableSetOf<String>()
+        val profFeatures = profile.optJSONArray("features")
+        if (profFeatures != null) {
+            for (i in 0 until profFeatures.length()) {
+                val f = profFeatures.optString(i).trim().lowercase()
+                if (f.isNotEmpty()) featureSet.add(f)
+            }
+        }
+        for (d in 0 until devices.length()) {
+            val dev = devices.optJSONObject(d) ?: continue
+            val backend = dev.optString("backend", "").trim().lowercase()
+            if (backend.isNotEmpty()) featureSet.add(backend)
+        }
+
+        val reqFeatures = req.optJSONArray("required_features")
+        if (reqFeatures != null) {
+            for (i in 0 until reqFeatures.length()) {
+                val needed = reqFeatures.optString(i).trim().lowercase()
+                if (needed.isNotEmpty() && needed !in featureSet) {
+                    missing.add("feature:$needed")
+                }
+            }
+        }
+
+        val reqAnyFeatures = req.optJSONArray("required_any_features")
+        if (reqAnyFeatures != null && reqAnyFeatures.length() > 0) {
+            var anyMatch = false
+            for (i in 0 until reqAnyFeatures.length()) {
+                val needed = reqAnyFeatures.optString(i).trim().lowercase()
+                if (needed.isNotEmpty() && needed in featureSet) {
+                    anyMatch = true
+                    break
+                }
+            }
+            if (!anyMatch) {
+                missing.add("any_feature")
+            }
+        }
+
+        return missing
     }
 
     private fun checkGuardrail(): Frame? {
