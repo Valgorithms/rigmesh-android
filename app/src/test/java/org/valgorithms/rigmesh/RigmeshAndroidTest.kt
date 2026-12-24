@@ -1492,4 +1492,102 @@ class RigmeshAndroidTest {
         controller.handleFrame(Frame(JSONObject().put("op", "stream_close").put("session_id", sessionId)), pcId.peerId)
         assertTrue(controller.activeStreamPeerIds().isEmpty())
     }
+
+    @Test
+    fun githubApkUpdaterReusesVerifiedCacheAndCleansOldApks() {
+        val dir = java.nio.file.Files.createTempDirectory("rigmesh-apk-cache-").toFile()
+        try {
+            val goodApk = File(dir, "rigmesh-android-v0.9.0-release.apk")
+            goodApk.writeBytes("signed-release-bytes".toByteArray())
+            val sha = MessageDigest.getInstance("SHA-256").digest(goodApk.readBytes()).joinToString("") { "%02x".format(it) }
+            val oldApk = File(dir, "rigmesh-android-v0.8.0-release.apk").apply { writeBytes("old".toByteArray()) }
+            val partFile = File(dir, "rigmesh-android-v0.9.0-release.apk.part").apply { writeBytes("partial".toByteArray()) }
+            val rel = org.valgorithms.rigmesh.updater.ApkReleaseInfo(
+                repository = GitHubApkUpdater.DEFAULT_REPO,
+                tagName = "v0.9.0",
+                version = "0.9.0",
+                apkName = goodApk.name,
+                apkUrl = "https://example.invalid/app.apk",
+                sha256 = sha,
+                releaseUrl = null,
+            )
+
+            val hit = GitHubApkUpdater.cachedVerifiedApk(dir, rel)
+            assertTrue(hit != null && hit.absolutePath == goodApk.absolutePath)
+
+            GitHubApkUpdater.cleanupOldApks(dir, goodApk.name)
+            assertTrue(goodApk.exists())
+            assertFalse(oldApk.exists())
+            assertFalse(partFile.exists())
+
+            goodApk.writeBytes("corrupted".toByteArray())
+            assertEquals(null, GitHubApkUpdater.cachedVerifiedApk(dir, rel))
+            assertFalse(goodApk.exists())
+
+            val unsignedCheck = org.valgorithms.rigmesh.updater.ApkUpdateCheck(
+                currentVersion = "0.8.0",
+                latestVersion = "0.9.0",
+                updateAvailable = true,
+                release = rel.copy(apkName = "rigmesh-android-v0.9.0-unsigned.apk"),
+                message = "Update available",
+            )
+            assertEquals(null, GitHubApkUpdater.isInstallableSignedRelease(unsignedCheck))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun autoUpdateCoordinatorThrottlesAndDefersWhileStreaming() {
+        val coord = org.valgorithms.rigmesh.updater.AutoUpdateCoordinator
+        assertTrue(coord.shouldPollNow(nowMs = 1000L, lastCheckMs = 0L, minIntervalMs = 120_000L))
+        assertFalse(coord.shouldPollNow(nowMs = 60_000L, lastCheckMs = 10_000L, minIntervalMs = 120_000L))
+        assertTrue(coord.shouldPollNow(nowMs = 130_000L, lastCheckMs = 10_000L, minIntervalMs = 120_000L))
+
+        assertTrue(coord.shouldLaunchInstallerNow(true, false, false, "v0.9.0", null))
+        assertFalse(coord.shouldLaunchInstallerNow(false, false, false, "v0.9.0", null))
+        assertFalse(coord.shouldLaunchInstallerNow(true, true, false, "v0.9.0", null))
+        assertFalse(coord.shouldLaunchInstallerNow(true, false, true, "v0.9.0", null))
+        assertFalse(coord.shouldLaunchInstallerNow(true, false, false, "v0.9.0", "v0.9.0"))
+        assertTrue(coord.shouldLaunchInstallerNow(true, false, false, "v0.9.1", "v0.9.0"))
+    }
+
+    @Test
+    fun workerServerTriggerUpdateRpcRequiresTrustedPeer() {
+        val serverId = DeviceIdentity.generate()
+        val clientId = DeviceIdentity.generate()
+        val rogueId = DeviceIdentity.generate()
+        val serverTrust = TrustStore().apply {
+            trust(TrustedPeer(clientId.peerId, clientId.publicKey, "pc", setOf("observe")))
+        }
+        val clientTrust = TrustStore().apply {
+            trust(TrustedPeer(serverId.peerId, serverId.publicKey, "phone", setOf("observe")))
+        }
+        var triggered = 0
+        val server = AndroidWorkerServer(
+            identity = serverId,
+            trustStore = serverTrust,
+            inventoryProvider = { JSONObject().put("os_env", "android") },
+            updateTriggerHandler = {
+                triggered++
+                JSONObject().put("ok", true).put("action", "update_check_started")
+            },
+        )
+        val port = server.start("127.0.0.1", 0)
+        try {
+            val reply = AndroidPoolClient(clientId, clientTrust).request("127.0.0.1", port, "trigger_update")
+            assertTrue(reply.header.getBoolean("ok"))
+            assertEquals("update_check_started", reply.header.getString("action"))
+            assertEquals(1, triggered)
+
+            try {
+                AndroidPoolClient(rogueId, clientTrust).request("127.0.0.1", port, "trigger_update")
+                fail("Untrusted peer must be rejected")
+            } catch (_: SecurityException) {
+            }
+            assertEquals(1, triggered)
+        } finally {
+            server.stop()
+        }
+    }
 }

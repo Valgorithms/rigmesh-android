@@ -10,6 +10,7 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.media.MediaFormat
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -63,6 +64,7 @@ import org.valgorithms.rigmesh.stream.TouchTapAction
 import org.valgorithms.rigmesh.stream.VideoScaleMode
 import org.valgorithms.rigmesh.stream.VideoViewportLayout
 import org.valgorithms.rigmesh.updater.ApkReleaseInfo
+import org.valgorithms.rigmesh.updater.AutoUpdateCoordinator
 import org.valgorithms.rigmesh.updater.GitHubApkUpdater
 import org.valgorithms.rigmesh.vgpu.AndroidPoolClient
 import org.valgorithms.rigmesh.wan.AndroidUdpTransportClient
@@ -74,6 +76,7 @@ import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.hypot
 
@@ -91,6 +94,12 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var videoHeight: Int = 720
     @Volatile private var hostHidLive: Boolean = false
     @Volatile private var hostHidDriver: String = ""
+    @Volatile private var lastUpdateCheckMs: Long = 0L
+    @Volatile private var pendingVerifiedApk: Pair<String, File>? = null
+    @Volatile private var lastLaunchedUpdateTag: String? = null
+    @Volatile private var installedVersionName: String = "0.2.0"
+    private val updateCheckInFlight = AtomicBoolean(false)
+    private var updatePollFuture: ScheduledFuture<*>? = null
     private var isFullscreen: Boolean = false
     private var fullscreenLandscape: Boolean = true
     private var hudVisible: Boolean = true
@@ -115,6 +124,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnScaleFullscreen: Button
     private lateinit var tvPhoneHostStatus: TextView
     private lateinit var btnTogglePhoneShare: Button
+    private lateinit var nodeStore: PersistentNodeStore
+    private lateinit var tvUpdateView: TextView
+    private lateinit var swAutoUpdateView: SwitchMaterial
 
     private val backPressedCallback = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
@@ -152,6 +164,8 @@ class MainActivity : AppCompatActivity() {
         val tvPool = findViewById<TextView>(R.id.tvPoolStatus)
         val tvStream = findViewById<TextView>(R.id.tvStreamStatus)
         val tvUpdate = findViewById<TextView>(R.id.tvUpdateStatus)
+        tvUpdateView = tvUpdate
+        swAutoUpdateView = findViewById(R.id.swAutoUpdate)
         val btnCopyOffer = findViewById<Button>(R.id.btnCopyOffer)
         val swWorker = findViewById<SwitchMaterial>(R.id.swShareWorker)
         val etHost = findViewById<TextInputEditText>(R.id.etHostAddress)
@@ -206,9 +220,12 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
             "0.2.0"
         }
+        installedVersionName = installedVersion
         tvUpdate.text = "Installed version: $installedVersion"
 
         val store = PersistentNodeStore(filesDir)
+        nodeStore = store
+        swAutoUpdateView.isChecked = store.loadAutoUpdateEnabled()
         val identity = store.loadOrCreateIdentity()
 
         val snapshot = AndroidHardwareDiscovery.snapshotFromContext(this)
@@ -916,54 +933,147 @@ class MainActivity : AppCompatActivity() {
         }
         refreshPhoneHostUi(null)
 
-        btnUpdate.setOnClickListener {
-            checkForUpdates(installedVersion, tvUpdate, silentIfUpToDate = false)
+        swAutoUpdateView.setOnCheckedChangeListener { _, isChecked ->
+            store.saveAutoUpdateEnabled(isChecked)
+            if (isChecked) {
+                tvUpdate.text = "Auto-update enabled — checking GitHub Releases..."
+                checkForUpdates(installedVersion, tvUpdate, manual = false)
+            } else {
+                tvUpdate.text = "Auto-update paused. Tap Check for updates anytime."
+            }
         }
 
-        checkForUpdates(installedVersion, tvUpdate, silentIfUpToDate = true)
+        btnUpdate.setOnClickListener {
+            checkForUpdates(installedVersion, tvUpdate, manual = true)
+        }
+
+        checkForUpdates(installedVersion, tvUpdate, manual = false)
+        updatePollFuture = feedbackExecutor.scheduleWithFixedDelay({
+            if (!isFinishing && !isDestroyed && store.loadAutoUpdateEnabled()) {
+                checkForUpdates(installedVersion, tvUpdate, manual = false)
+            }
+        }, 5L, 5L, TimeUnit.MINUTES)
     }
 
-    private fun checkForUpdates(installedVersion: String, tvUpdate: TextView, silentIfUpToDate: Boolean) {
-        if (!silentIfUpToDate) {
-            tvUpdate.text = "Checking GitHub Releases..."
+    private fun checkForUpdates(installedVersion: String, tvUpdate: TextView, manual: Boolean) {
+        if (!manual && !::nodeStore.isInitialized) return
+        if (!manual && !nodeStore.loadAutoUpdateEnabled()) return
+        if (!updateCheckInFlight.compareAndSet(false, true)) {
+            return
+        }
+        lastUpdateCheckMs = System.currentTimeMillis()
+        if (manual) {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    tvUpdate.text = "Checking GitHub Releases..."
+                }
+            }
         }
         Thread {
-            val check = try {
-                GitHubApkUpdater.checkLatest(installedVersion)
+            try {
+                val lastEtag = nodeStore.loadLastUpdateEtag()
+                val check = GitHubApkUpdater.checkLatest(
+                    currentVersion = installedVersion,
+                    lastEtag = if (manual) null else lastEtag,
+                )
+                if (check.etag != null && check.etag != lastEtag) {
+                    nodeStore.saveLastUpdateEtag(check.etag)
+                }
+                val installableRel = GitHubApkUpdater.isInstallableSignedRelease(check)
+                if (installableRel != null) {
+                    val outDir = File(cacheDir, "updates")
+                    val cached = GitHubApkUpdater.cachedVerifiedApk(outDir, installableRel)
+                    val verified = if (cached != null) {
+                        cached
+                    } else {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                tvUpdate.text = "Downloading ${installableRel.tagName}..."
+                            }
+                        }
+                        GitHubApkUpdater.downloadAndVerifyApk(installableRel, outDir)
+                    }
+                    GitHubApkUpdater.cleanupOldApks(outDir, verified.name)
+                    pendingVerifiedApk = installableRel.tagName to verified
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            tvUpdate.text = "Verified ${installableRel.tagName} (${verified.name})."
+                            maybeInstallPendingApk(forceManual = manual)
+                        }
+                    }
+                } else {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (manual) {
+                            tvUpdate.text = if (check.updateAvailable && check.release?.apkName.isNullOrBlank()) {
+                                "Update ${check.latestVersion} found, but no signed installable APK is published yet."
+                            } else {
+                                check.message
+                            }
+                        } else if (check.updateAvailable) {
+                            tvUpdate.text = "Update ${check.latestVersion} found (waiting for signed APK)."
+                        }
+                    }
+                }
             } catch (e: Exception) {
-                if (!silentIfUpToDate) {
+                if (manual) {
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed) {
                             tvUpdate.text = "Update check unavailable: ${e.message ?: "offline"}"
                         }
                     }
                 }
-                return@Thread
-            }
-            runOnUiThread {
-                if (isFinishing || isDestroyed) {
-                    return@runOnUiThread
-                }
-                val rel = check.release
-                val installableRel = rel?.takeIf {
-                    check.updateAvailable
-                        && !it.apkName.isNullOrBlank()
-                        && !it.apkName.contains("-unsigned", ignoreCase = true)
-                        && !it.apkUrl.isNullOrBlank()
-                        && !it.sha256.isNullOrBlank()
-                }
-                if (installableRel != null) {
-                    tvUpdate.text = check.message
-                    promptInstallUpdate(installableRel, tvUpdate)
-                } else if (!silentIfUpToDate) {
-                    tvUpdate.text = if (check.updateAvailable && rel?.apkName.isNullOrBlank()) {
-                        "Update ${check.latestVersion} found, but no signed installable APK is published yet."
-                    } else {
-                        check.message
-                    }
-                }
+            } finally {
+                updateCheckInFlight.set(false)
             }
         }.start()
+    }
+
+    private fun maybeInstallPendingApk(forceManual: Boolean = false) {
+        val pending = pendingVerifiedApk ?: return
+        val (tagName, verifiedApk) = pending
+        if (!verifiedApk.isFile) {
+            pendingVerifiedApk = null
+            return
+        }
+        val allowAuto = forceManual || (::nodeStore.isInitialized && nodeStore.loadAutoUpdateEnabled())
+        val isStreaming = activeStreamClient != null
+        val canLaunchNow = AutoUpdateCoordinator.shouldLaunchInstallerNow(
+            autoUpdateEnabled = allowAuto,
+            isStreaming = isStreaming,
+            isFullscreen = isFullscreen,
+            tagName = tagName,
+            lastLaunchedTag = if (forceManual) null else lastLaunchedUpdateTag,
+        )
+        if (!canLaunchNow) {
+            if (isStreaming || isFullscreen) {
+                tvUpdateView.text = "Verified $tagName ready — will install when stream ends."
+            }
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            tvUpdateView.text = "Verified $tagName ready — allow Rigmesh to install updates."
+            AlertDialog.Builder(this)
+                .setTitle("Allow Automatic Updates")
+                .setMessage("Rigmesh verified $tagName (SHA-256). Grant \"Install unknown apps\" once so future updates open in 1 tap.")
+                .setPositiveButton("Allow Installs from Rigmesh") { _, _ ->
+                    try {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:$packageName"),
+                            )
+                        )
+                    } catch (_: Exception) {
+                    }
+                }
+                .setNegativeButton("Later", null)
+                .show()
+            return
+        }
+        lastLaunchedUpdateTag = tagName
+        tvUpdateView.text = "Installing $tagName (tap Update to confirm)..."
+        startActivity(GitHubApkUpdater.createInstallIntent(this, verifiedApk))
     }
 
     private fun refreshPairedUi(
@@ -1282,7 +1392,10 @@ class MainActivity : AppCompatActivity() {
         if (activeStreamClient == null) {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
-        videoViewportFrame.post { updateVideoSurfaceLayout() }
+        videoViewportFrame.post {
+            updateVideoSurfaceLayout()
+            maybeInstallPendingApk()
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -1325,6 +1438,9 @@ class MainActivity : AppCompatActivity() {
             if (!isFullscreen && !isFinishing && !isDestroyed) {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
+            if (!isFinishing && !isDestroyed) {
+                maybeInstallPendingApk()
+            }
         }
         try {
             peripherals?.releaseAll()
@@ -1361,40 +1477,22 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshPhoneHostUi(null)
+        if (::nodeStore.isInitialized && ::tvUpdateView.isInitialized && nodeStore.loadAutoUpdateEnabled()) {
+            maybeInstallPendingApk()
+            val now = System.currentTimeMillis()
+            if (AutoUpdateCoordinator.shouldPollNow(now, lastUpdateCheckMs, 120_000L)) {
+                checkForUpdates(installedVersionName, tvUpdateView, manual = false)
+            }
+        }
     }
 
     override fun onDestroy() {
         RigmeshHostStreamService.onStateChanged = null
+        updatePollFuture?.cancel(true)
+        updatePollFuture = null
         disconnectRemoteSession()
         hidSendExecutor.shutdownNow()
         feedbackExecutor.shutdownNow()
         super.onDestroy()
-    }
-
-    private fun promptInstallUpdate(release: ApkReleaseInfo, tvUpdate: TextView) {
-        AlertDialog.Builder(this)
-            .setTitle("Update ${release.tagName} available")
-            .setMessage("Download ${release.apkName}, verify SHA-256 checksum, and open the Android installer?")
-            .setPositiveButton("Download & Verify") { _, _ ->
-                tvUpdate.text = "Downloading ${release.tagName}..."
-                Thread {
-                    val outcome = try {
-                        val outDir = File(cacheDir, "updates")
-                        val verified = GitHubApkUpdater.downloadAndVerifyApk(release, outDir)
-                        runOnUiThread {
-                            tvUpdate.text = "Verified ${verified.name}. Launching installer..."
-                            startActivity(GitHubApkUpdater.createInstallIntent(this, verified))
-                        }
-                        null
-                    } catch (e: Exception) {
-                        "Update failed: ${e.message ?: "error"}"
-                    }
-                    if (outcome != null) {
-                        runOnUiThread { tvUpdate.text = outcome }
-                    }
-                }.start()
-            }
-            .setNegativeButton("Later", null)
-            .show()
     }
 }

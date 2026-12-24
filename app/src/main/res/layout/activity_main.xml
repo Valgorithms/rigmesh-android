@@ -369,6 +369,14 @@
                     android:layout_marginTop="6dp"
                     android:text="Installed version: 0.1.0" />
 
+                <com.google.android.material.switchmaterial.SwitchMaterial
+                    android:id="@+id/swAutoUpdate"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:checked="true"
+                    android:text="Auto-check &amp; download signed updates" />
+
                 <Button
                     android:id="@+id/btnCheckUpdate"
                     android:layout_width="match_parent"
