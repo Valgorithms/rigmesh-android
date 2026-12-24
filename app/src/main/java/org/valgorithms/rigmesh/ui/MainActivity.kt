@@ -1,6 +1,7 @@
 package org.valgorithms.rigmesh.ui
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -8,8 +9,10 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.media.MediaFormat
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.MotionEvent
@@ -28,8 +31,10 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -44,6 +49,8 @@ import org.valgorithms.rigmesh.peripherals.TouchGamepadMapper
 import org.valgorithms.rigmesh.policy.MobileSharePolicy
 import org.valgorithms.rigmesh.security.PairingManager
 import org.valgorithms.rigmesh.security.PersistentNodeStore
+import org.valgorithms.rigmesh.service.RigmeshHostStreamService
+import org.valgorithms.rigmesh.service.RigmeshInputAccessibilityService
 import org.valgorithms.rigmesh.service.RigmeshNodeService
 import org.valgorithms.rigmesh.stream.AnnexBParser
 import org.valgorithms.rigmesh.stream.EncodedMediaFrame
@@ -106,10 +113,29 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fullscreenHudBar: HorizontalScrollView
     private lateinit var btnShowHud: Button
     private lateinit var btnScaleFullscreen: Button
+    private lateinit var tvPhoneHostStatus: TextView
+    private lateinit var btnTogglePhoneShare: Button
 
     private val backPressedCallback = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
             exitFullscreen()
+        }
+    }
+
+    private val mediaProjectionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            val intent = Intent(this, RigmeshHostStreamService::class.java).apply {
+                action = RigmeshHostStreamService.ACTION_START
+                putExtra(RigmeshHostStreamService.EXTRA_RESULT_CODE, result.resultCode)
+                putExtra(RigmeshHostStreamService.EXTRA_RESULT_DATA, result.data)
+            }
+            ContextCompat.startForegroundService(this, intent)
+            refreshPhoneHostUi("Starting encrypted phone screen host...")
+        } else {
+            Toast.makeText(this, "Screen sharing permission canceled.", Toast.LENGTH_SHORT).show()
+            refreshPhoneHostUi(null)
         }
     }
 
@@ -155,6 +181,9 @@ class MainActivity : AppCompatActivity() {
         val viewTouchpad = findViewById<TextView>(R.id.viewTouchpad)
         val btnMouseLeft = findViewById<Button>(R.id.btnMouseLeft)
         val btnMouseRight = findViewById<Button>(R.id.btnMouseRight)
+        tvPhoneHostStatus = findViewById(R.id.tvPhoneHostStatus)
+        btnTogglePhoneShare = findViewById(R.id.btnTogglePhoneShare)
+        val btnEnableAccessibility = findViewById<Button>(R.id.btnEnableAccessibility)
         val btnUpdate = findViewById<Button>(R.id.btnCheckUpdate)
 
         val baseHudPadPx = (8 * resources.displayMetrics.density).toInt()
@@ -857,6 +886,36 @@ class MainActivity : AppCompatActivity() {
             }.start()
         }
 
+        btnTogglePhoneShare.setOnClickListener {
+            if (RigmeshHostStreamService.isSharing) {
+                startService(Intent(this, RigmeshHostStreamService::class.java).apply {
+                    action = RigmeshHostStreamService.ACTION_STOP
+                })
+                refreshPhoneHostUi("Stopping phone screen sharing...")
+            } else {
+                val activePeers = store.loadTrustStore().allPeers().filter { !it.revoked }
+                if (activePeers.isEmpty()) {
+                    val msg = "Pair at least one PC before sharing this phone screen."
+                    tvPhoneHostStatus.text = msg
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    return@setOnClickListener
+                }
+                val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
+            }
+        }
+
+        btnEnableAccessibility.setOnClickListener {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+
+        RigmeshHostStreamService.onStateChanged = { _, msg ->
+            if (!isFinishing && !isDestroyed) {
+                refreshPhoneHostUi(msg)
+            }
+        }
+        refreshPhoneHostUi(null)
+
         btnUpdate.setOnClickListener {
             checkForUpdates(installedVersion, tvUpdate, silentIfUpToDate = false)
         }
@@ -1281,7 +1340,31 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun refreshPhoneHostUi(statusOverride: String?) {
+        if (!::tvPhoneHostStatus.isInitialized || !::btnTogglePhoneShare.isInitialized) return
+        val sharing = RigmeshHostStreamService.isSharing
+        val touchEnabled = RigmeshInputAccessibilityService.isEnabled
+        btnTogglePhoneShare.text = if (sharing) {
+            "Stop Sharing Phone Screen"
+        } else {
+            "Share Phone Screen & Control (UDP :45120)"
+        }
+        tvPhoneHostStatus.text = statusOverride ?: if (sharing) {
+            val touchLabel = if (touchEnabled) "Remote Touch READY" else "Video Only (enable Accessibility for touch)"
+            "Sharing phone screen on UDP :${RigmeshHostStreamService.HOST_UDP_PORT} • $touchLabel"
+        } else {
+            val touchLabel = if (touchEnabled) "Accessibility enabled" else "Accessibility OFF (observe-only until enabled)"
+            "Phone screen sharing is OFF • $touchLabel"
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshPhoneHostUi(null)
+    }
+
     override fun onDestroy() {
+        RigmeshHostStreamService.onStateChanged = null
         disconnectRemoteSession()
         hidSendExecutor.shutdownNow()
         feedbackExecutor.shutdownNow()
