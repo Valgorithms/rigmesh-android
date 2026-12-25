@@ -16,8 +16,10 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -72,15 +74,18 @@ import org.valgorithms.rigmesh.service.RigmeshNodeService
 import org.valgorithms.rigmesh.service.RigmeshVpnService
 import org.valgorithms.rigmesh.stream.AnnexBParser
 import org.valgorithms.rigmesh.stream.EncodedMediaFrame
+import org.valgorithms.rigmesh.stream.FrameReassembler
 import org.valgorithms.rigmesh.stream.HardwareVideoDecoder
 import org.valgorithms.rigmesh.stream.ImaAdpcmAudioPlayer
 import org.valgorithms.rigmesh.stream.MediaTrack
 import org.valgorithms.rigmesh.stream.ReceiverFeedbackStats
+import org.valgorithms.rigmesh.stream.RollingFeedbackTracker
 import org.valgorithms.rigmesh.stream.StreamReceiverClient
 import org.valgorithms.rigmesh.stream.TouchGestureClassifier
 import org.valgorithms.rigmesh.stream.TouchTapAction
 import org.valgorithms.rigmesh.stream.VideoScaleMode
 import org.valgorithms.rigmesh.stream.VideoViewportLayout
+import org.valgorithms.rigmesh.stream.VideoViewportZoomState
 import org.valgorithms.rigmesh.updater.ApkReleaseInfo
 import org.valgorithms.rigmesh.updater.AutoUpdateCoordinator
 import org.valgorithms.rigmesh.updater.GitHubApkUpdater
@@ -113,6 +118,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var pendingVpnStart: Triple<String, Int, Boolean>? = null
     @Volatile private var activePeripheralClient: PeripheralRemoteClient? = null
     @Volatile private var activeStreamClient: StreamReceiverClient? = null
+    @Volatile private var activeFeedbackTracker: RollingFeedbackTracker? = null
     @Volatile private var activeStreamSessionId: String? = null
     @Volatile private var activeSurface: Surface? = null
     @Volatile private var videoDecoder: HardwareVideoDecoder? = null
@@ -144,12 +150,14 @@ class MainActivity : AppCompatActivity() {
     private val hidSendExecutor = Executors.newSingleThreadExecutor()
     private val feedbackExecutor = Executors.newSingleThreadScheduledExecutor()
     private val inputMapper = TouchGamepadMapper()
+    private val videoZoomState = VideoViewportZoomState()
 
     private lateinit var mainScrollView: ScrollView
     private lateinit var inlineVideoSlot: FrameLayout
     private lateinit var videoViewportFrame: FrameLayout
     private lateinit var surfaceStreamVideo: SurfaceView
     private lateinit var tvVideoStats: TextView
+    private lateinit var btnResetZoom: Button
     private lateinit var fullscreenOverlay: FrameLayout
     private lateinit var fullscreenVideoSlot: FrameLayout
     private lateinit var fullscreenHudBar: HorizontalScrollView
@@ -239,6 +247,11 @@ class MainActivity : AppCompatActivity() {
         videoViewportFrame = findViewById(R.id.videoViewportFrame)
         surfaceStreamVideo = findViewById(R.id.surfaceStreamVideo)
         tvVideoStats = findViewById(R.id.tvVideoStats)
+        btnResetZoom = findViewById(R.id.btnResetZoom)
+        btnResetZoom.setOnClickListener {
+            videoZoomState.reset()
+            applyVideoZoomTransform()
+        }
         val btnFullscreen = findViewById<Button>(R.id.btnFullscreen)
         fullscreenOverlay = findViewById(R.id.fullscreenOverlay)
         fullscreenVideoSlot = findViewById(R.id.fullscreenVideoSlot)
@@ -302,7 +315,7 @@ class MainActivity : AppCompatActivity() {
             batteryPercent = snapshot.batteryPercent,
             isCharging = snapshot.isCharging,
             thermalStatus = snapshot.thermalStatus,
-            onWifi = true,
+            onWifi = snapshot.onWifi,
         )
         tvHardware.text = "ID: ${identity.peerId.take(14)} | Devices: ${inventory.getInt("device_count")} | Battery: ${snapshot.batteryPercent}% | ${verdict.reason}"
 
@@ -374,7 +387,7 @@ class MainActivity : AppCompatActivity() {
             val offer = PairingManager.createPairingOffer(
                 identity = identity,
                 label = "android-phone",
-                scopes = setOf("observe", "compute", "stream_view", "input_pointer", "input_gamepad"),
+                scopes = setOf("observe", "compute", "lifecycle", "stream_view", "input_pointer", "input_gamepad"),
             )
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("Rigmesh Pairing Offer", offer.toString()))
@@ -567,9 +580,13 @@ class MainActivity : AppCompatActivity() {
                     val udp = AndroidUdpTransportClient(host, port, identity, currentTrust)
                     val rttMs = udp.probeRttMs()
                     udp.connect()
-                    val stream = StreamReceiverClient(udpClient = udp)
-                    val peripherals = PeripheralRemoteClient(udpClient = udp)
                     val isLan = isPrivateLanHost(host)
+                    val stream = StreamReceiverClient(
+                        udpClient = udp,
+                        reassembler = FrameReassembler.forNetworkMode(isLan),
+                    )
+                    val feedbackTracker = RollingFeedbackTracker(initialRttMs = rttMs)
+                    val peripherals = PeripheralRemoteClient(udpClient = udp)
                     val requestedProfile = JSONObject()
                         .put("width", 1280)
                         .put("height", 720)
@@ -580,7 +597,7 @@ class MainActivity : AppCompatActivity() {
                         applicationId = "desktop",
                         profileJson = requestedProfile,
                         preferSkipCrc = true,
-                        maxFragmentPayload = if (isLan) 1400 else 1170,
+                        maxFragmentPayload = StreamReceiverClient.maxFragmentPayloadForMode(isLan),
                     )
                     val sessionId = session.optString("session_id", "")
                     val sessProfile = session.optJSONObject("profile")
@@ -611,12 +628,14 @@ class MainActivity : AppCompatActivity() {
                     activeUdpClient = udp
                     activeUdpEndpoint = target
                     activeStreamClient = stream
+                    activeFeedbackTracker = feedbackTracker
                     activePeripheralClient = peripherals
                     activeStreamSessionId = sessionId.takeIf { it.isNotEmpty() }
 
                     attachVideoDecoderIfReady(activeSurface, width, height, mime)
                     if (sessionId.isNotEmpty()) {
                         stream.onIdrNeeded = {
+                            activeFeedbackTracker?.markIdrRequested()
                             val nowNs = System.nanoTime()
                             val prevNs = lastInstantIdrNs.get()
                             if ((prevNs == 0L || nowNs - prevNs >= 350_000_000L) &&
@@ -679,19 +698,18 @@ class MainActivity : AppCompatActivity() {
                         feedbackFuture = feedbackExecutor.scheduleAtFixedRate({
                             val activeStream = activeStreamClient ?: return@scheduleAtFixedRate
                             val activeSid = activeStreamSessionId ?: return@scheduleAtFixedRate
+                            val tracker = activeFeedbackTracker ?: return@scheduleAtFixedRate
                             try {
-                                val needsIdr = activeStream.reassembler.consumeIdrRecoveryFlag()
-                                val lossRatio = if (needsIdr) 0.05 else 0.0
-                                activeStream.sendFeedback(
-                                    ReceiverFeedbackStats(
-                                        sessionId = activeSid,
-                                        rttMs = rttMs,
-                                        lossRatio = lossRatio,
-                                        jitterMs = 0.0,
-                                        decodeQueueDepth = 0,
-                                        requestIdr = needsIdr,
-                                    )
+                                if (activeUdpClient === udp && udp.isConnected) {
+                                    runCatching { udp.probeRttMs(probeTimeoutMs = 500, maxAttempts = 1) }
+                                        .onSuccess { sample -> tracker.recordRttSample(sample) }
+                                }
+                                val stats = tracker.buildFeedbackStats(
+                                    sessionId = activeSid,
+                                    reassembler = activeStream.reassembler,
+                                    decodeQueueDepth = 0,
                                 )
+                                activeStream.sendFeedback(stats)
                             } catch (_: Exception) {
                             }
                         }, 2L, 2L, TimeUnit.SECONDS)
@@ -739,28 +757,64 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        fun attachTouchpadListener(targetView: View) {
+        val scaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val vw = videoViewportFrame.width.toFloat()
+                    val vh = videoViewportFrame.height.toFloat()
+                    val focusOffsetX = detector.focusX - (vw / 2f)
+                    val focusOffsetY = detector.focusY - (vh / 2f)
+                    videoZoomState.zoomBy(detector.scaleFactor, vw, vh, focusOffsetX, focusOffsetY)
+                    applyVideoZoomTransform()
+                    return true
+                }
+            },
+        )
+        val doubleTapResetDetector = GestureDetector(
+            this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    if (videoZoomState.isZoomed) {
+                        videoZoomState.reset()
+                        applyVideoZoomTransform()
+                        return true
+                    }
+                    return false
+                }
+            },
+        )
+
+        fun attachTouchpadListener(targetView: View, enableZoomPan: Boolean = false) {
             var activePointerId = MotionEvent.INVALID_POINTER_ID
             var maxPointerCount = 0
+            var wasMultiTouch = false
             var lastX = 0f
             var lastY = 0f
+            var prevFocusX = 0f
+            var prevFocusY = 0f
             var remX = 0f
             var remY = 0f
             var movedTotal = 0f
             var downTimeMs = 0L
             targetView.setOnTouchListener { v, ev ->
+                if (enableZoomPan) {
+                    scaleDetector.onTouchEvent(ev)
+                    doubleTapResetDetector.onTouchEvent(ev)
+                }
                 val peripherals = activePeripheralClient
                 if (peripherals == null) {
                     if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
                         Toast.makeText(this, "Tap 'Connect Stream & Input' first.", Toast.LENGTH_SHORT).show()
                     }
-                    return@setOnTouchListener false
+                    return@setOnTouchListener enableZoomPan
                 }
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         v.parent?.requestDisallowInterceptTouchEvent(true)
                         activePointerId = ev.getPointerId(0)
                         maxPointerCount = 1
+                        wasMultiTouch = false
                         lastX = ev.getX(0)
                         lastY = ev.getY(0)
                         remX = 0f
@@ -771,14 +825,19 @@ class MainActivity : AppCompatActivity() {
                     }
                     MotionEvent.ACTION_POINTER_DOWN -> {
                         v.parent?.requestDisallowInterceptTouchEvent(true)
+                        wasMultiTouch = true
                         if (ev.pointerCount > maxPointerCount) {
                             maxPointerCount = ev.pointerCount
+                        }
+                        if (ev.pointerCount >= 2) {
+                            prevFocusX = (ev.getX(0) + ev.getX(1)) / 2f
+                            prevFocusY = (ev.getY(0) + ev.getY(1)) / 2f
                         }
                         true
                     }
                     MotionEvent.ACTION_MOVE -> {
                         v.parent?.requestDisallowInterceptTouchEvent(true)
-                        if (ev.pointerCount == 1) {
+                        if (ev.pointerCount == 1 && !wasMultiTouch) {
                             val idx = ev.findPointerIndex(activePointerId)
                             if (idx < 0) {
                                 activePointerId = ev.getPointerId(0)
@@ -786,11 +845,13 @@ class MainActivity : AppCompatActivity() {
                                 lastY = ev.getY(0)
                                 return@setOnTouchListener true
                             }
-                            val stepX = ev.getX(idx) - lastX
-                            val stepY = ev.getY(idx) - lastY
+                            val rawStepX = ev.getX(idx) - lastX
+                            val rawStepY = ev.getY(idx) - lastY
                             lastX = ev.getX(idx)
                             lastY = ev.getY(idx)
-                            movedTotal += hypot(stepX.toDouble(), stepY.toDouble()).toFloat()
+                            val stepX = if (enableZoomPan) videoZoomState.scalePointerDelta(rawStepX) else rawStepX
+                            val stepY = if (enableZoomPan) videoZoomState.scalePointerDelta(rawStepY) else rawStepY
+                            movedTotal += hypot(rawStepX.toDouble(), rawStepY.toDouble()).toFloat()
                             remX += stepX
                             remY += stepY
                             val dx = remX.toInt()
@@ -823,14 +884,22 @@ class MainActivity : AppCompatActivity() {
                                     }
                                 }
                             }
-                        } else {
-                            val idx = ev.findPointerIndex(activePointerId)
-                            if (idx >= 0) {
-                                val stepX = ev.getX(idx) - lastX
-                                val stepY = ev.getY(idx) - lastY
-                                lastX = ev.getX(idx)
-                                lastY = ev.getY(idx)
-                                movedTotal += hypot(stepX.toDouble(), stepY.toDouble()).toFloat()
+                        } else if (ev.pointerCount >= 2) {
+                            val fx = (ev.getX(0) + ev.getX(1)) / 2f
+                            val fy = (ev.getY(0) + ev.getY(1)) / 2f
+                            val panDx = fx - prevFocusX
+                            val panDy = fy - prevFocusY
+                            prevFocusX = fx
+                            prevFocusY = fy
+                            movedTotal += hypot(panDx.toDouble(), panDy.toDouble()).toFloat()
+                            if (enableZoomPan && videoZoomState.isZoomed && !scaleDetector.isInProgress) {
+                                videoZoomState.panBy(
+                                    deltaX = panDx,
+                                    deltaY = panDy,
+                                    viewportWidth = videoViewportFrame.width.toFloat(),
+                                    viewportHeight = videoViewportFrame.height.toFloat(),
+                                )
+                                applyVideoZoomTransform()
                             }
                         }
                         true
@@ -877,20 +946,22 @@ class MainActivity : AppCompatActivity() {
                         }
                         activePointerId = MotionEvent.INVALID_POINTER_ID
                         maxPointerCount = 0
+                        wasMultiTouch = false
                         true
                     }
                     MotionEvent.ACTION_CANCEL -> {
                         v.parent?.requestDisallowInterceptTouchEvent(false)
                         activePointerId = MotionEvent.INVALID_POINTER_ID
                         maxPointerCount = 0
+                        wasMultiTouch = false
                         true
                     }
                     else -> false
                 }
             }
         }
-        attachTouchpadListener(viewTouchpad)
-        attachTouchpadListener(videoViewportFrame)
+        attachTouchpadListener(viewTouchpad, enableZoomPan = false)
+        attachTouchpadListener(videoViewportFrame, enableZoomPan = true)
 
         fun bindMouseButton(button: Button, code: Int) {
             button.setOnTouchListener { v, ev ->
@@ -1590,9 +1661,30 @@ class MainActivity : AppCompatActivity() {
             surfaceStreamVideo.layoutParams = lp
         }
         if (videoViewportFrame.isInLayout) {
-            surfaceStreamVideo.post(apply)
+            surfaceStreamVideo.post {
+                apply()
+                applyVideoZoomTransform()
+            }
         } else {
             apply()
+            applyVideoZoomTransform()
+        }
+    }
+
+    private fun applyVideoZoomTransform() {
+        val transform = videoZoomState.currentTransform(
+            viewportWidth = videoViewportFrame.width.toFloat(),
+            viewportHeight = videoViewportFrame.height.toFloat(),
+        )
+        surfaceStreamVideo.scaleX = transform.scale
+        surfaceStreamVideo.scaleY = transform.scale
+        surfaceStreamVideo.translationX = transform.translateX
+        surfaceStreamVideo.translationY = transform.translateY
+        if (::btnResetZoom.isInitialized) {
+            btnResetZoom.visibility = if (videoZoomState.isZoomed) View.VISIBLE else View.GONE
+            if (videoZoomState.isZoomed) {
+                btnResetZoom.text = "${"%.1f".format(transform.scale)}x"
+            }
         }
     }
 
@@ -1708,6 +1800,7 @@ class MainActivity : AppCompatActivity() {
         val udp = activeUdpClient
         activePeripheralClient = null
         activeStreamClient = null
+        activeFeedbackTracker = null
         activeStreamSessionId = null
         activeUdpClient = null
         activeUdpEndpoint = null
@@ -1715,7 +1808,11 @@ class MainActivity : AppCompatActivity() {
         hostHidDriver = ""
         sentHidEvents.set(0L)
         decodedVideoFrames.set(0L)
+        videoZoomState.reset()
         runOnUiThread {
+            if (::surfaceStreamVideo.isInitialized && ::videoViewportFrame.isInitialized) {
+                applyVideoZoomTransform()
+            }
             if (!isFullscreen && !isFinishing && !isDestroyed) {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
@@ -1809,12 +1906,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun createBsmClient(target: BsmTarget, identity: DeviceIdentity): BsmOperatorClient {
-        val udp = activeUdpClient
-        return if (udp != null && udp.isConnected && activeUdpEndpoint == target.endpoint) {
-            BsmOperatorClient.fromUdp(udp)
-        } else {
-            BsmOperatorClient.fromTcp(AndroidPoolClient(identity, target.trustStore), target.host, target.port)
-        }
+        // Always use a dedicated TCP RM01 session so BSM ops never hijack an active UDP stream.
+        return BsmOperatorClient.fromTcp(AndroidPoolClient(identity, target.trustStore), target.host, target.port)
     }
 
     private fun refreshBsmSnapshot(
@@ -1924,7 +2017,14 @@ class MainActivity : AppCompatActivity() {
             }
             addActionButton(R.string.bsm_action_restart, isDestructive = false) {
                 val target = resolveBsmTarget(store, etHost) ?: return@addActionButton
-                runBsmRegionAction(target, identity, region, BsmAction.RESTART)
+                AlertDialog.Builder(this)
+                    .setTitle(R.string.bsm_confirm_restart_title)
+                    .setMessage(getString(R.string.bsm_confirm_restart_message, region.displayName, region.regionId))
+                    .setPositiveButton(R.string.bsm_action_restart) { _, _ ->
+                        runBsmRegionAction(target, identity, region, BsmAction.RESTART, confirmed = true)
+                    }
+                    .setNegativeButton(R.string.bsm_confirm_cancel, null)
+                    .show()
             }
             addActionButton(R.string.bsm_action_stop, isDestructive = true) {
                 val target = resolveBsmTarget(store, etHost) ?: return@addActionButton
@@ -1932,7 +2032,7 @@ class MainActivity : AppCompatActivity() {
                     .setTitle(R.string.bsm_confirm_stop_title)
                     .setMessage(getString(R.string.bsm_confirm_stop_message, region.displayName, region.regionId))
                     .setPositiveButton(R.string.bsm_action_stop) { _, _ ->
-                        runBsmRegionAction(target, identity, region, BsmAction.STOP)
+                        runBsmRegionAction(target, identity, region, BsmAction.STOP, confirmed = true)
                     }
                     .setNegativeButton(R.string.bsm_confirm_cancel, null)
                     .show()
@@ -1948,12 +2048,13 @@ class MainActivity : AppCompatActivity() {
         identity: DeviceIdentity,
         region: BsmRegionState,
         action: BsmAction,
+        confirmed: Boolean = false,
     ) {
         tvBsmStatus.text = getString(R.string.bsm_loading_action, action.wireValue, region.regionId)
         Thread {
             val outcome = try {
                 val client = createBsmClient(target, identity)
-                Result.success(client.regionAction(region.regionId, action, target.peerId))
+                Result.success(client.regionAction(region.regionId, action, target.peerId, confirmed = confirmed))
             } catch (e: Exception) {
                 Result.failure(e)
             }
@@ -1983,7 +2084,7 @@ class MainActivity : AppCompatActivity() {
         Thread {
             val outcome = try {
                 val client = createBsmClient(target, identity)
-                Result.success(client.estop())
+                Result.success(client.estop(confirmed = true, reason = "operator estop from android"))
             } catch (e: Exception) {
                 Result.failure(e)
             }

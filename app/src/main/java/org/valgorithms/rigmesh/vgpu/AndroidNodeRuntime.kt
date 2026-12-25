@@ -14,6 +14,7 @@ import org.valgorithms.rigmesh.security.SessionHandshake
 import org.valgorithms.rigmesh.security.TrustStore
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
@@ -43,6 +44,7 @@ class AndroidWorkerServer(
     private val trustStoreProvider: () -> TrustStore = { trustStore },
     private val updateTriggerHandler: (() -> JSONObject)? = null,
     private val telemetryProvider: AndroidTelemetryProvider? = null,
+    private val wifiProvider: (() -> Boolean)? = null,
 ) {
     private val shadowResources = ConcurrentHashMap<String, ByteArray>()
     private var serverSocket: ServerSocket? = null
@@ -268,7 +270,7 @@ class AndroidWorkerServer(
             batteryPercent = snap.batteryPercent,
             isCharging = snap.isCharging,
             thermalStatus = snap.thermalStatus,
-            onWifi = true,
+            onWifi = wifiProvider?.invoke() ?: snap.onWifi,
         ).allowed
 
         val profile = JSONObject()
@@ -376,7 +378,7 @@ class AndroidWorkerServer(
             batteryPercent = snap.batteryPercent,
             isCharging = snap.isCharging,
             thermalStatus = snap.thermalStatus,
-            onWifi = true,
+            onWifi = wifiProvider?.invoke() ?: snap.onWifi,
         )
         return if (verdict.allowed) {
             null
@@ -445,7 +447,8 @@ class AndroidPoolClient(
         payload: ByteArray = ByteArray(0),
         timeoutMs: Int = 5000,
     ): Frame {
-        Socket(host, port).use { sock ->
+        Socket().use { sock ->
+            sock.connect(InetSocketAddress(host, port), timeoutMs)
             sock.soTimeout = timeoutMs
             val input = sock.getInputStream()
             val output = sock.getOutputStream()

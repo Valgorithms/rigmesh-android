@@ -14,6 +14,9 @@ class PeripheralRemoteClient(
     private val tcpClient: AndroidPoolClient? = null,
     private val host: String = "",
     private val port: Int = 0,
+    private val buttonUpRedundantCopies: Int = DEFAULT_BUTTON_UP_REDUNDANT_COPIES,
+    private val buttonUpSpacingMs: Long = DEFAULT_BUTTON_UP_SPACING_MS,
+    private val sleepFn: (Long) -> Unit = { Thread.sleep(it) },
 ) {
     fun acquireLease(
         scopes: List<String>,
@@ -51,7 +54,7 @@ class PeripheralRemoteClient(
         applicationId: String? = null,
     ): JSONObject? {
         if (preferDatagram && udpClient != null && event.kind != InputEventKind.CLIPBOARD_SYNC) {
-            udpClient.sendDatagram(InputPacketCodec.encode(event))
+            sendDatagramEvent(event) { payload -> udpClient.sendDatagram(payload) }
             return null
         }
         val header = JSONObject().put("event", event.toJson())
@@ -77,11 +80,30 @@ class PeripheralRemoteClient(
         return reply.header
     }
 
+    internal fun sendDatagramEvent(event: HidEvent, sender: (ByteArray) -> Unit) {
+        val encoded = InputPacketCodec.encode(event)
+        sender(encoded)
+        if (event.kind == InputEventKind.POINTER_BUTTON && !event.pressed) {
+            val extraCopies = buttonUpRedundantCopies.coerceIn(0, 3)
+            for (i in 0 until extraCopies) {
+                if (buttonUpSpacingMs > 0L) {
+                    sleepFn(buttonUpSpacingMs)
+                }
+                sender(encoded)
+            }
+        }
+    }
+
     private fun sendRpc(op: String, extraHeader: JSONObject = JSONObject()): Frame {
         if (udpClient != null) {
             return udpClient.sendFrame(op, extraHeader)
         }
         val tcp = tcpClient ?: throw IllegalStateException("No UDP or TCP transport configured for PeripheralRemoteClient.")
         return tcp.request(host, port, op, extraHeader)
+    }
+
+    companion object {
+        const val DEFAULT_BUTTON_UP_REDUNDANT_COPIES = 1
+        const val DEFAULT_BUTTON_UP_SPACING_MS = 12L
     }
 }

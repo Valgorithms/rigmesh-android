@@ -14,6 +14,8 @@
     <string name="bsm_action_wake">Wake</string>
     <string name="bsm_action_restart">Restart</string>
     <string name="bsm_action_stop">Stop</string>
+    <string name="bsm_confirm_restart_title">Confirm Region Restart</string>
+    <string name="bsm_confirm_restart_message">Restart region %1$s (%2$s)? Connected players will reconnect.</string>
     <string name="bsm_confirm_stop_title">Confirm Region Stop</string>
     <string name="bsm_confirm_stop_message">Stop region %1$s (%2$s)? Connected players will be disconnected.</string>
     <string name="bsm_confirm_estop_title">Confirm Emergency Stop</string>

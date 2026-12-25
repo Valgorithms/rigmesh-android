@@ -18,10 +18,14 @@ import java.util.Base64
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Single-socket encrypted UDP client wire-compatible with PHP Rigmesh UdpTransportServer:
@@ -54,6 +58,10 @@ class AndroidUdpTransportClient(
     private val sendLock = Any()
     private val bgRunning = AtomicBoolean(false)
     private val pendingRpcs = ConcurrentHashMap<Int, CompletableFuture<Frame>>()
+    private val pendingProbes = ConcurrentHashMap<String, CompletableFuture<Double>>()
+    private val lastSendTimeNs = AtomicLong(0L)
+    private var keepaliveExecutor: ScheduledExecutorService? = null
+    private var keepaliveFuture: ScheduledFuture<*>? = null
     private var rxThread: Thread? = null
     @Volatile private var session: SecureSession? = null
     @Volatile private var sessionToken: ByteArray? = null
@@ -66,7 +74,7 @@ class AndroidUdpTransportClient(
         datagramListener = listener
     }
 
-    fun startBackgroundReceiver() {
+    fun startBackgroundReceiver(keepaliveIntervalSeconds: Long = DEFAULT_KEEPALIVE_INTERVAL_SECONDS) {
         check(isConnected) { "Cannot start background UDP receiver before connect()." }
         if (!bgRunning.compareAndSet(false, true)) return
         val thread = Thread({
@@ -82,6 +90,11 @@ class AndroidUdpTransportClient(
                 try {
                     pkt.setLength(recvBuf.size)
                     socket.receive(pkt)
+                    if (pkt.length == 9 && (pkt.data[0].toInt() and 0xFF) == PKT_PROBE_ACK) {
+                        val nonceHex = probeNonceHex(pkt.data, 1)
+                        pendingProbes.remove(nonceHex)?.complete(System.nanoTime().toDouble())
+                        continue
+                    }
                     if (pkt.length <= 17) continue
                     val type = pkt.data[0].toInt() and 0xFF
                     if (type != PKT_DATAGRAM && type != PKT_RPC) continue
@@ -126,44 +139,115 @@ class AndroidUdpTransportClient(
             start()
         }
         rxThread = thread
+        if (keepaliveIntervalSeconds > 0L) {
+            val interval = keepaliveIntervalSeconds.coerceIn(5L, 55L)
+            val exec = Executors.newSingleThreadScheduledExecutor { r ->
+                Thread(r, "rigmesh-udp-keepalive").apply { isDaemon = true }
+            }
+            keepaliveExecutor = exec
+            keepaliveFuture = exec.scheduleAtFixedRate({
+                if (!bgRunning.get() || !isConnected) return@scheduleAtFixedRate
+                val idleNs = System.nanoTime() - lastSendTimeNs.get()
+                if (lastSendTimeNs.get() == 0L || idleNs >= TimeUnit.SECONDS.toNanos(interval)) {
+                    try {
+                        sendKeepaliveProbe()
+                    } catch (_: Exception) {
+                    }
+                }
+            }, interval, interval, TimeUnit.SECONDS)
+        }
+    }
+
+    fun sendKeepaliveProbe() {
+        val nonce = ByteArray(8).also { rng.nextBytes(it) }
+        val req = byteArrayOf(PKT_PROBE.toByte()) + nonce
+        synchronized(sendLock) {
+            if (!socket.isClosed) {
+                socket.send(DatagramPacket(req, req.size, targetAddress, port))
+                lastSendTimeNs.set(System.nanoTime())
+            }
+        }
     }
 
     fun stopBackgroundReceiver() {
         bgRunning.set(false)
+        keepaliveFuture?.cancel(true)
+        keepaliveFuture = null
+        keepaliveExecutor?.shutdownNow()
+        keepaliveExecutor = null
         val err = IllegalStateException("UDP receiver stopped.")
         for (key in pendingRpcs.keys.toList()) {
             pendingRpcs.remove(key)?.completeExceptionally(err)
         }
+        for (key in pendingProbes.keys.toList()) {
+            pendingProbes.remove(key)?.completeExceptionally(err)
+        }
         rxThread = null
     }
 
-    @Synchronized
-    fun probeRttMs(probeTimeoutMs: Int = 1500): Double {
+    fun probeRttMs(
+        probeTimeoutMs: Int = 1500,
+        maxAttempts: Int = DEFAULT_PROBE_MAX_ATTEMPTS,
+    ): Double = runWithRetry(maxAttempts = maxAttempts) {
+        probeRttMsOnce(probeTimeoutMs)
+    }
+
+    private fun probeRttMsOnce(probeTimeoutMs: Int): Double {
         val nonce = ByteArray(8).also { rng.nextBytes(it) }
         val req = byteArrayOf(PKT_PROBE.toByte()) + nonce
-        socket.soTimeout = probeTimeoutMs
-        val startNs = System.nanoTime()
-        synchronized(sendLock) {
-            socket.send(DatagramPacket(req, req.size, targetAddress, port))
-        }
-
-        val recvBuf = ByteArray(2048)
-        val deadline = System.nanoTime() + probeTimeoutMs * 1_000_000L
-        while (System.nanoTime() < deadline) {
-            val pkt = DatagramPacket(recvBuf, recvBuf.size)
-            socket.receive(pkt)
-            if (pkt.length == 9 && (pkt.data[0].toInt() and 0xFF) == PKT_PROBE_ACK) {
-                val echoed = pkt.data.copyOfRange(1, 9)
-                if (echoed.contentEquals(nonce)) {
-                    return (System.nanoTime() - startNs) / 1_000_000.0
+        if (bgRunning.get()) {
+            val nonceHex = probeNonceHex(nonce, 0)
+            val future = CompletableFuture<Double>()
+            pendingProbes[nonceHex] = future
+            val startNs = System.nanoTime()
+            try {
+                synchronized(sendLock) {
+                    socket.send(DatagramPacket(req, req.size, targetAddress, port))
+                    lastSendTimeNs.set(System.nanoTime())
                 }
+                val recvNs = future.get(probeTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
+                return ((recvNs - startNs) / 1_000_000.0).coerceAtLeast(0.0)
+            } catch (_: TimeoutException) {
+                throw SocketTimeoutException("UDP RTT probe timed out.")
+            } catch (e: ExecutionException) {
+                throw (e.cause ?: e)
+            } finally {
+                pendingProbes.remove(nonceHex)
             }
         }
-        throw SocketTimeoutException("UDP RTT probe timed out.")
+        synchronized(this) {
+            socket.soTimeout = probeTimeoutMs
+            val startNs = System.nanoTime()
+            synchronized(sendLock) {
+                socket.send(DatagramPacket(req, req.size, targetAddress, port))
+                lastSendTimeNs.set(System.nanoTime())
+            }
+
+            val recvBuf = ByteArray(2048)
+            val deadline = System.nanoTime() + probeTimeoutMs * 1_000_000L
+            while (System.nanoTime() < deadline) {
+                val pkt = DatagramPacket(recvBuf, recvBuf.size)
+                socket.receive(pkt)
+                if (pkt.length == 9 && (pkt.data[0].toInt() and 0xFF) == PKT_PROBE_ACK) {
+                    val echoed = pkt.data.copyOfRange(1, 9)
+                    if (echoed.contentEquals(nonce)) {
+                        return (System.nanoTime() - startNs) / 1_000_000.0
+                    }
+                }
+            }
+            throw SocketTimeoutException("UDP RTT probe timed out.")
+        }
     }
 
     @Synchronized
-    fun connect() {
+    fun connect(maxAttempts: Int = DEFAULT_CONNECT_MAX_ATTEMPTS) {
+        if (isConnected) return
+        runWithRetry(maxAttempts = maxAttempts) {
+            connectOnce()
+        }
+    }
+
+    private fun connectOnce() {
         if (isConnected) return
         val handshake = SessionHandshake(identity, trustStore, isServer = false)
         val payloadJson = JSONObject()
@@ -174,6 +258,7 @@ class AndroidUdpTransportClient(
         socket.soTimeout = timeoutMs
         synchronized(sendLock) {
             socket.send(DatagramPacket(packet, packet.size, targetAddress, port))
+            lastSendTimeNs.set(System.nanoTime())
         }
 
         val recvBuf = ByteArray(8192)
@@ -201,11 +286,24 @@ class AndroidUdpTransportClient(
         extraHeader: JSONObject = JSONObject(),
         payload: ByteArray = ByteArray(0),
         rpcTimeoutMs: Int = timeoutMs,
+        maxAttempts: Int = DEFAULT_RPC_MAX_ATTEMPTS,
     ): Frame {
         connect()
+        val reqId = nextReqId.getAndIncrement()
+        return runWithRetry(maxAttempts = maxAttempts) {
+            sendFrameAttempt(op, extraHeader, payload, rpcTimeoutMs, reqId)
+        }
+    }
+
+    private fun sendFrameAttempt(
+        op: String,
+        extraHeader: JSONObject,
+        payload: ByteArray,
+        rpcTimeoutMs: Int,
+        reqId: Int,
+    ): Frame {
         val activeSession = session ?: error("UDP session missing.")
         val token = sessionToken ?: error("UDP token missing.")
-        val reqId = nextReqId.getAndIncrement()
         val header = JSONObject(extraHeader.toString())
             .put("op", op)
             .put("req_id", reqId)
@@ -218,6 +316,7 @@ class AndroidUdpTransportClient(
                 synchronized(sendLock) {
                     val outPacket = byteArrayOf(PKT_RPC.toByte()) + token + activeSession.encrypt(wire)
                     socket.send(DatagramPacket(outPacket, outPacket.size, targetAddress, port))
+                    lastSendTimeNs.set(System.nanoTime())
                 }
                 return future.get(rpcTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
             } catch (_: TimeoutException) {
@@ -235,6 +334,7 @@ class AndroidUdpTransportClient(
                 val outPacket = byteArrayOf(PKT_RPC.toByte()) + token + encrypted
                 socket.soTimeout = rpcTimeoutMs
                 socket.send(DatagramPacket(outPacket, outPacket.size, targetAddress, port))
+                lastSendTimeNs.set(System.nanoTime())
             }
 
             val recvBuf = ByteArray(65535)
@@ -274,6 +374,7 @@ class AndroidUdpTransportClient(
         synchronized(sendLock) {
             val packet = byteArrayOf(PKT_DATAGRAM.toByte()) + token + activeSession.encrypt(payload)
             socket.send(DatagramPacket(packet, packet.size, targetAddress, port))
+            lastSendTimeNs.set(System.nanoTime())
         }
     }
 
@@ -310,6 +411,50 @@ class AndroidUdpTransportClient(
         const val PKT_PROBE = 0x03
         const val PKT_PROBE_ACK = 0x04
         const val PKT_DATAGRAM = 0x05
+
+        const val DEFAULT_PROBE_MAX_ATTEMPTS = 2
+        const val DEFAULT_CONNECT_MAX_ATTEMPTS = 3
+        const val DEFAULT_RPC_MAX_ATTEMPTS = 2
+        const val DEFAULT_RETRY_BACKOFF_MS = 100L
+        // Stay comfortably below UdpTransportServer's 90s idle timeout.
+        const val DEFAULT_KEEPALIVE_INTERVAL_SECONDS = 25L
+
+        private fun probeNonceHex(data: ByteArray, offset: Int): String {
+            val sb = StringBuilder(16)
+            for (i in 0 until 8) {
+                val v = data[offset + i].toInt() and 0xFF
+                sb.append("0123456789abcdef"[v ushr 4])
+                sb.append("0123456789abcdef"[v and 0x0F])
+            }
+            return sb.toString()
+        }
+
+        /**
+         * Bounded exponential backoff retry helper for single-shot UDP timeout failures.
+         * Non-timeout exceptions (e.g., SecurityException) propagate immediately.
+         */
+        fun <T> runWithRetry(
+            maxAttempts: Int = DEFAULT_RPC_MAX_ATTEMPTS,
+            initialBackoffMs: Long = DEFAULT_RETRY_BACKOFF_MS,
+            sleepFn: (Long) -> Unit = { Thread.sleep(it) },
+            block: (attempt: Int) -> T,
+        ): T {
+            val attempts = maxAttempts.coerceAtLeast(1)
+            var lastTimeout: SocketTimeoutException? = null
+            var backoff = initialBackoffMs.coerceAtLeast(0L)
+            for (attempt in 1..attempts) {
+                try {
+                    return block(attempt)
+                } catch (e: SocketTimeoutException) {
+                    lastTimeout = e
+                    if (attempt < attempts && backoff > 0L) {
+                        sleepFn(backoff)
+                        backoff = (backoff * 2L).coerceAtMost(1_000L)
+                    }
+                }
+            }
+            throw lastTimeout ?: SocketTimeoutException("UDP request timed out.")
+        }
     }
 }
 

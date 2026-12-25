@@ -286,6 +286,7 @@ object LanPairingClient {
     val DEFAULT_ANDROID_SCOPES: Set<String> = setOf(
         "observe",
         "compute",
+        "lifecycle",
         "stream_view",
         "input_pointer",
         "input_gamepad",

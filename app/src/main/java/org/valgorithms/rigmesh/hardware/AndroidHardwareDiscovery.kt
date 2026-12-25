@@ -5,11 +5,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 import org.json.JSONArray
 import org.json.JSONObject
+import org.valgorithms.rigmesh.policy.MobileSharePolicy
 import org.valgorithms.rigmesh.protocol.PrivacySanitizer
 
 data class HardwareSnapshot(
@@ -25,6 +28,7 @@ data class HardwareSnapshot(
     val isCharging: Boolean,
     val thermalStatus: Int,
     val provenance: String = "measured",
+    val onWifi: Boolean = true,
 )
 
 object AndroidHardwareDiscovery {
@@ -131,7 +135,22 @@ object AndroidHardwareDiscovery {
             isCharging = charging,
             thermalStatus = thermalStatus,
             provenance = "measured",
+            onWifi = isUnmeteredWifi(context),
         )
+    }
+
+    fun isUnmeteredWifi(context: Context): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            val activeNetwork = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(activeNetwork) ?: return false
+            val hasWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            val isNotMetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            MobileSharePolicy.isUnmeteredWifiState(hasWifi, isNotMetered)
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun discover(context: Context): JSONObject = discoverFromSnapshot(snapshotFromContext(context))

@@ -56,6 +56,7 @@ class RigmeshNodeService : Service() {
                 trustStoreProvider = { store.loadTrustStore() },
                 updateTriggerHandler = { triggerBackgroundUpdateCheck(store, force = true) },
                 telemetryProvider = AndroidTelemetryProvider(SystemTelemetrySource(applicationContext)),
+                wifiProvider = { AndroidHardwareDiscovery.isUnmeteredWifi(applicationContext) },
             )
             if (trustStore.allPeers().isNotEmpty()) {
                 try {

@@ -18,7 +18,11 @@ import android.os.Looper
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.IntentCompat
+import org.valgorithms.rigmesh.hardware.AndroidHardwareDiscovery
+import org.valgorithms.rigmesh.hardware.HardwareSnapshot
 import org.valgorithms.rigmesh.peripherals.AndroidTouchGestureTranslator
+import org.valgorithms.rigmesh.policy.MobileSharePolicy
+import org.valgorithms.rigmesh.policy.PolicyVerdict
 import org.valgorithms.rigmesh.security.PersistentNodeStore
 import org.valgorithms.rigmesh.stream.AndroidScreenEncoder
 import org.valgorithms.rigmesh.stream.ScreenCaptureGeometry
@@ -84,6 +88,14 @@ class RigmeshHostStreamService : Service() {
             val trustStore = store.loadTrustStore()
             if (trustStore.allPeers().none { !it.revoked }) {
                 stopHosting("Pair at least one PC before sharing this phone.")
+                stopSelf()
+                return START_NOT_STICKY
+            }
+
+            val snapshot = AndroidHardwareDiscovery.snapshotFromContext(this)
+            val policyVerdict = evaluateHostSharePolicy(snapshot)
+            if (!policyVerdict.allowed) {
+                stopHosting(policyVerdict.reason)
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -263,5 +275,23 @@ class RigmeshHostStreamService : Service() {
 
         @Volatile var isSharing: Boolean = false
         @Volatile var onStateChanged: ((Boolean, String) -> Unit)? = null
+
+        fun defaultHostSharePolicy(): MobileSharePolicy = MobileSharePolicy(
+            listenerEnabled = true,
+            allowOnBattery = true,
+            minBatteryPercent = 25,
+            pauseOnThermalModerate = true,
+            wifiOnly = true,
+        )
+
+        fun evaluateHostSharePolicy(
+            snapshot: HardwareSnapshot,
+            policy: MobileSharePolicy = defaultHostSharePolicy(),
+        ): PolicyVerdict = policy.evaluateSharing(
+            batteryPercent = snapshot.batteryPercent,
+            isCharging = snapshot.isCharging,
+            thermalStatus = snapshot.thermalStatus,
+            onWifi = snapshot.onWifi,
+        )
     }
 }

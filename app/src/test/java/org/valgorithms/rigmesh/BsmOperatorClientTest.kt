@@ -250,11 +250,13 @@ class BsmOperatorClientTest {
             BsmAction.RESTART to "restart",
             BsmAction.WAKE to "wake",
         )
+        val receiptRegex = Regex("^[A-Za-z0-9._-]{8,64}$")
         for ((action, wire) in expectedActions) {
-            val res = client.regionAction("civ13_eu-1.0", action, peerId = "peer_01")
+            val needsConfirm = action == BsmAction.STOP || action == BsmAction.RESTART
+            val res = client.regionAction("CIV13_EU-1", action, peerId = "peer_01", confirmed = needsConfirm)
             assertTrue(res.ok)
             assertEquals("bsm.panel.action", res.op)
-            assertEquals("civ13_eu-1.0", res.regionId)
+            assertEquals("civ13_eu-1", res.regionId)
             assertEquals(wire, res.action)
             assertEquals("accepted", res.status)
             assertEquals("simulated", res.provenance)
@@ -262,6 +264,22 @@ class BsmOperatorClientTest {
         assertEquals(4, seen.size)
         assertEquals(listOf("start", "stop", "restart", "wake"), seen.map { it.getString("action") })
         assertEquals("peer_01", seen[0].getString("peer_id"))
+        // stop (index 1) and restart (index 2) must carry strict boolean confirmed: true + valid receipt_id
+        for (idx in listOf(1, 2)) {
+            assertTrue(seen[idx].get("confirmed") === java.lang.Boolean.TRUE)
+            assertTrue(receiptRegex.matches(seen[idx].getString("receipt_id")))
+        }
+
+        // Unconfirmed stop/restart must fail before transport call
+        val preRejectCount = seen.size
+        for (unconfirmedAction in listOf(BsmAction.STOP, BsmAction.RESTART)) {
+            try {
+                client.regionAction("civ13_eu-1", unconfirmedAction, confirmed = false)
+                fail("Unconfirmed ${unconfirmedAction.wireValue} must be rejected")
+            } catch (_: IllegalArgumentException) {
+            }
+        }
+        assertEquals(preRejectCount, seen.size)
 
         assertEquals(BsmAction.WAKE, BsmAction.fromWire("WAKE"))
         try {
@@ -275,10 +293,12 @@ class BsmOperatorClientTest {
             "   ",
             "../escape",
             "..",
+            "-starts-with-dash",
+            "has.dot",
             "region with spaces",
             "civ13;drop",
             "civ13\nfoo",
-            "a".repeat(65),
+            "a".repeat(33),
         )
         val countBefore = seen.size
         for (badId in invalidRegionIds) {
@@ -290,8 +310,8 @@ class BsmOperatorClientTest {
         }
         assertEquals(countBefore, seen.size)
 
-        // Max-length boundary is allowed
-        val maxId = "a".repeat(64)
+        // Max-length boundary (32 chars) is allowed
+        val maxId = "a".repeat(32)
         assertTrue(client.regionAction(maxId, BsmAction.WAKE).ok)
 
         // Invalid peer_id rejected before transport call
@@ -310,7 +330,7 @@ class BsmOperatorClientTest {
                     .put("provenance", "measured")
             )
         }
-        val failed = failClient.regionAction("civ13-main", BsmAction.STOP)
+        val failed = failClient.regionAction("civ13-main", BsmAction.STOP, confirmed = true)
         assertFalse(failed.ok)
         assertEquals("civ13-main", failed.regionId)
         assertEquals("stop", failed.action)
@@ -323,9 +343,10 @@ class BsmOperatorClientTest {
 
     @Test
     fun estopSendsExpectedOpAndHandlesSuccessAndFailure() {
-        var sentOp = ""
+        var sentHeader = JSONObject()
+        val receiptRegex = Regex("^[A-Za-z0-9._-]{8,64}$")
         val okClient = BsmOperatorClient { frame ->
-            sentOp = frame.header.getString("op")
+            sentHeader = frame.header
             Frame(
                 JSONObject()
                     .put("ok", true)
@@ -334,8 +355,27 @@ class BsmOperatorClientTest {
                     .put("provenance", "measured")
             )
         }
-        val okRes = okClient.estop()
-        assertEquals("bsm.estop", sentOp)
+
+        // Unconfirmed estop must be rejected
+        try {
+            okClient.estop(confirmed = false)
+            fail("Unconfirmed estop must be rejected")
+        } catch (_: IllegalArgumentException) {
+        }
+
+        // Invalid receipt_id must be rejected
+        try {
+            okClient.estop(confirmed = true, receiptId = "short")
+            fail("Invalid receipt_id must be rejected")
+        } catch (_: IllegalArgumentException) {
+        }
+
+        val longReason = "  " + "r".repeat(250) + "  "
+        val okRes = okClient.estop(confirmed = true, reason = longReason)
+        assertEquals("bsm.estop", sentHeader.getString("op"))
+        assertTrue(sentHeader.get("confirmed") === java.lang.Boolean.TRUE)
+        assertTrue(receiptRegex.matches(sentHeader.getString("receipt_id")))
+        assertEquals(200, sentHeader.getString("reason").length)
         assertTrue(okRes.ok)
         assertEquals("bsm.estop", okRes.op)
         assertEquals("estop", okRes.action)
@@ -351,10 +391,65 @@ class BsmOperatorClientTest {
                     .put("provenance", "measured")
             )
         }
-        val failRes = failClient.estop()
+        val failRes = failClient.estop(confirmed = true)
         assertFalse(failRes.ok)
         assertEquals("error", failRes.status)
         assertFalse(failRes.error!!.contains("203.0.113.42"))
+    }
+
+    @Test
+    fun panelSnapshotReadsRunFieldAndFractionalDoubleMbHeadroom() {
+        val client = BsmOperatorClient {
+            Frame(
+                JSONObject()
+                    .put("ok", true)
+                    .put("provenance", "measured")
+                    .put(
+                        "host_metrics",
+                        JSONObject()
+                            .put("logical_cores", 16)
+                            .put("free_cores", 11.5)
+                            .put("free_memory_mb", 12345.6)
+                            .put("total_memory_mb", 32768.2)
+                            .put("free_disk_mb", "98765.4")
+                    )
+                    .put(
+                        "regions",
+                        JSONArray()
+                            .put(
+                                JSONObject()
+                                    .put("region_id", "civ13-run-only")
+                                    .put("display_name", "Run Field Only")
+                                    .put("run", "running")
+                            )
+                            .put(
+                                JSONObject()
+                                    .put("region_id", "civ13-state-wins")
+                                    .put("state", "stopped")
+                                    .put("run", "running")
+                            )
+                            .put(
+                                JSONObject()
+                                    .put("region_id", "civ13-status-only")
+                                    .put("status", "idle")
+                            )
+                    )
+            )
+        }
+        val snap = client.panelSnapshot()
+        assertEquals(12346L, snap.hostMetrics.freeMemoryMb)
+        assertEquals(32768L, snap.hostMetrics.totalMemoryMb)
+        assertEquals(98765L, snap.hostMetrics.freeDiskMb)
+        assertEquals(3, snap.regions.size)
+        assertEquals("running", snap.regions[0].state)
+        assertEquals("stopped", snap.regions[1].state)
+        assertEquals("idle", snap.regions[2].state)
+
+        // Negative double headroom still fails closed to null
+        val negClient = BsmOperatorClient {
+            Frame(JSONObject().put("ok", true).put("free_memory_mb", -42.5))
+        }
+        assertNull(negClient.metrics().freeMemoryMb)
     }
 
     @Test
@@ -472,7 +567,7 @@ class BsmOperatorClientTest {
                 val wake = client.regionAction("civ13-eu", BsmAction.WAKE)
                 assertTrue(wake.ok)
                 assertEquals("wake", wake.action)
-                val estop = client.estop()
+                val estop = client.estop(confirmed = true)
                 assertTrue(estop.ok)
                 assertEquals("halted", estop.status)
             }
