@@ -193,11 +193,11 @@ object NetworkConditionDetector {
         if (conditions.udpBlocked || conditions.directTcpBlocked) {
             return TrafficProfile.StrictFirewall
         }
-        if (conditions.isCellular || (conditions.isMetered && !conditions.isLanReachable)) {
-            return TrafficProfile.CellularMetered
-        }
         if (conditions.isPublicOrCaptiveWifi) {
             return TrafficProfile.PublicWifi
+        }
+        if (conditions.isCellular || (conditions.isMetered && !conditions.isLanReachable)) {
+            return TrafficProfile.CellularMetered
         }
         if (conditions.isLanReachable && !conditions.isMetered) {
             return TrafficProfile.DirectLan
