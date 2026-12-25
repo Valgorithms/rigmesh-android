@@ -1,5 +1,6 @@
 package org.valgorithms.rigmesh.security
 
+import org.bouncycastle.crypto.InvalidCipherTextException
 import org.bouncycastle.crypto.agreement.X25519Agreement
 import org.bouncycastle.crypto.digests.Blake2bDigest
 import org.bouncycastle.crypto.modes.ChaCha20Poly1305
@@ -10,13 +11,19 @@ import org.bouncycastle.crypto.params.KeyParameter
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
 import org.bouncycastle.crypto.params.X25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
+import org.json.JSONArray
 import org.json.JSONObject
+import org.valgorithms.rigmesh.network.CipherSuite
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 data class TrustedPeer(
     val peerId: String,
@@ -166,6 +173,43 @@ object XChaCha20Poly1305 {
     }
 }
 
+/**
+ * JCA AES-256-GCM AEAD helper matching PHP libsodium `sodium_crypto_aead_aes256gcm_{encrypt,decrypt}`
+ * with a 12-byte nonce (`salt[0..3] || seqBytes`) and 128-bit authentication tag.
+ */
+object Aes256GcmAead {
+    private const val TAG_BITS = 128
+
+    val isAvailable: Boolean by lazy {
+        try {
+            Cipher.getInstance("AES/GCM/NoPadding")
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun encrypt(plaintext: ByteArray, ad: ByteArray, nonce12: ByteArray, key: ByteArray): ByteArray {
+        require(nonce12.size == 12 && key.size == 32) { "Invalid AES-256-GCM key or nonce length." }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(TAG_BITS, nonce12))
+        cipher.updateAAD(ad)
+        return cipher.doFinal(plaintext)
+    }
+
+    fun decrypt(ciphertextAndTag: ByteArray, ad: ByteArray, nonce12: ByteArray, key: ByteArray): ByteArray {
+        require(nonce12.size == 12 && key.size == 32) { "Invalid AES-256-GCM key or nonce length." }
+        try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(TAG_BITS, nonce12))
+            cipher.updateAAD(ad)
+            return cipher.doFinal(ciphertextAndTag)
+        } catch (e: GeneralSecurityException) {
+            throw SecurityException("AEAD authentication tag verification failed.", e)
+        }
+    }
+}
+
 class SecureSession(
     val remotePeerId: String,
     private val txKey: ByteArray,
@@ -175,29 +219,94 @@ class SecureSession(
     private val txDirTag: String,
     private val rxDirTag: String,
     private val allowOutOfOrderWindow: Boolean = false,
+    val cipherSuite: CipherSuite = CipherSuite.XChaCha20Poly1305,
+    val paddingBucketBytes: Int = 0,
 ) {
     private val txLock = Any()
     private val rxLock = Any()
     private var sendSeq: Long = 0L
     private var recvSeq: Long = 0L
     private var replayWindowBits: Long = 0L
+    private var bytesEncryptedCount: Long = 0L
+    private var bytesDecryptedCount: Long = 0L
 
     init {
         require(txKey.size == 32 && rxKey.size == 32) { "Invalid AEAD session key length." }
         require(txSalt.size == 16 && rxSalt.size == 16) { "Invalid AEAD nonce salt length." }
+        require(paddingBucketBytes in 0..MAX_PADDING_BUCKET_BYTES) {
+            "Padding bucket must be between 0 and $MAX_PADDING_BUCKET_BYTES bytes."
+        }
+        require(isCipherAvailable(cipherSuite)) {
+            "Cipher suite '${cipherSuite.wireName}' is not available on this host."
+        }
+    }
+
+    fun sendSeq(): Long = synchronized(txLock) { sendSeq }
+
+    fun recvSeq(): Long = synchronized(rxLock) { recvSeq }
+
+    fun bytesEncrypted(): Long = synchronized(txLock) { bytesEncryptedCount }
+
+    fun bytesDecrypted(): Long = synchronized(rxLock) { bytesDecryptedCount }
+
+    fun needsRekey(maxBytes: Long = DEFAULT_REKEY_MAX_BYTES, maxPackets: Long = DEFAULT_REKEY_MAX_PACKETS): Boolean {
+        val txBytes: Long
+        val sSeq: Long
+        synchronized(txLock) {
+            txBytes = bytesEncryptedCount
+            sSeq = sendSeq
+        }
+        val rxBytes: Long
+        val rSeq: Long
+        synchronized(rxLock) {
+            rxBytes = bytesDecryptedCount
+            rSeq = recvSeq
+        }
+        return (txBytes + rxBytes) >= maxBytes || sSeq >= maxPackets || rSeq >= maxPackets
+    }
+
+    /**
+     * Derive a fresh forward-secret SecureSession for the next key epoch using keyed BLAKE2b
+     * matching PHP libsodium `sodium_crypto_generichash`.
+     */
+    fun rekey(epoch: Int = 1): SecureSession {
+        val nextTxKey = keyedBlake2b("RIGMESH-REKEY-KEY|$txDirTag|$epoch".toByteArray(StandardCharsets.US_ASCII), txKey, 32)
+        val nextRxKey = keyedBlake2b("RIGMESH-REKEY-KEY|$rxDirTag|$epoch".toByteArray(StandardCharsets.US_ASCII), rxKey, 32)
+        val nextTxSalt = keyedBlake2b("RIGMESH-REKEY-SALT|$txDirTag|$epoch".toByteArray(StandardCharsets.US_ASCII), txSalt, 16)
+        val nextRxSalt = keyedBlake2b("RIGMESH-REKEY-SALT|$rxDirTag|$epoch".toByteArray(StandardCharsets.US_ASCII), rxSalt, 16)
+
+        return SecureSession(
+            remotePeerId = remotePeerId,
+            txKey = nextTxKey,
+            rxKey = nextRxKey,
+            txSalt = nextTxSalt,
+            rxSalt = nextRxSalt,
+            txDirTag = txDirTag,
+            rxDirTag = rxDirTag,
+            allowOutOfOrderWindow = allowOutOfOrderWindow,
+            cipherSuite = cipherSuite,
+            paddingBucketBytes = paddingBucketBytes,
+        )
     }
 
     fun encrypt(plaintext: ByteArray): ByteArray = synchronized(txLock) {
         sendSeq += 1L
         val seqBytes = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(sendSeq).array()
-        val nonce = txSalt + seqBytes
+        val inner = applyPadding(plaintext)
+        val nonce = buildNonce(txSalt, txDirTag, seqBytes)
         val ad = txDirTag.toByteArray(StandardCharsets.US_ASCII) + seqBytes
-        val ct = XChaCha20Poly1305.encrypt(plaintext, ad, nonce, txKey)
+        val ct = when (cipherSuite) {
+            CipherSuite.XChaCha20Poly1305 -> XChaCha20Poly1305.encrypt(inner, ad, nonce, txKey)
+            CipherSuite.Aes256Gcm -> Aes256GcmAead.encrypt(inner, ad, nonce, txKey)
+            CipherSuite.Aegis256 -> throw UnsupportedOperationException("AEGIS-256 is not available on this host.")
+        }
+        bytesEncryptedCount += inner.size.toLong()
         seqBytes + ct
     }
 
     fun decrypt(packet: ByteArray): ByteArray = synchronized(rxLock) {
-        if (packet.size < 8 + 16) {
+        val tagBytes = 16
+        if (packet.size < 8 + tagBytes) {
             throw SecurityException("Encrypted packet too short.")
         }
         val seqBytes = packet.copyOfRange(0, 8)
@@ -210,7 +319,7 @@ class SecureSession(
             if (seq <= recvSeq) {
                 throw SecurityException("Replay or out-of-order encrypted packet rejected.")
             }
-        } else if (seq <= recvSeq) {
+        } else if (recvSeq > 0L && seq <= recvSeq) {
             val delta = recvSeq - seq
             if (delta >= 64L || ((replayWindowBits ushr delta.toInt()) and 1L) != 0L) {
                 throw SecurityException("Replay or out-of-window encrypted packet rejected.")
@@ -218,12 +327,25 @@ class SecureSession(
         }
 
         val ct = packet.copyOfRange(8, packet.size)
-        val nonce = rxSalt + seqBytes
+        val nonce = buildNonce(rxSalt, rxDirTag, seqBytes)
         val ad = rxDirTag.toByteArray(StandardCharsets.US_ASCII) + seqBytes
-        val plaintext = XChaCha20Poly1305.decrypt(ct, ad, nonce, rxKey)
+        val inner = try {
+            when (cipherSuite) {
+                CipherSuite.XChaCha20Poly1305 -> XChaCha20Poly1305.decrypt(ct, ad, nonce, rxKey)
+                CipherSuite.Aes256Gcm -> Aes256GcmAead.decrypt(ct, ad, nonce, rxKey)
+                CipherSuite.Aegis256 -> throw UnsupportedOperationException("AEGIS-256 is not available on this host.")
+            }
+        } catch (e: InvalidCipherTextException) {
+            throw SecurityException("AEAD authentication tag verification failed.", e)
+        }
+
+        val plaintext = stripPadding(inner)
 
         if (!allowOutOfOrderWindow) {
             recvSeq = seq
+        } else if (recvSeq == 0L) {
+            recvSeq = seq
+            replayWindowBits = 1L
         } else if (seq > recvSeq) {
             val shift = seq - recvSeq
             replayWindowBits = if (shift >= 64L) 1L else ((replayWindowBits shl shift.toInt()) or 1L)
@@ -232,7 +354,85 @@ class SecureSession(
             val delta = (recvSeq - seq).toInt()
             replayWindowBits = replayWindowBits or (1L shl delta)
         }
+        bytesDecryptedCount += inner.size.toLong()
         plaintext
+    }
+
+    private fun buildNonce(salt: ByteArray, dirTag: String, seqBytes: ByteArray): ByteArray = when (cipherSuite) {
+        CipherSuite.XChaCha20Poly1305 -> salt + seqBytes // 16 + 8 = 24 bytes
+        CipherSuite.Aes256Gcm -> salt.copyOfRange(0, 4) + seqBytes // 4 + 8 = 12 bytes
+        CipherSuite.Aegis256 ->
+            keyedBlake2b("RIGMESH-AEGIS256-NPUB|$dirTag".toByteArray(StandardCharsets.US_ASCII), salt, 24) + seqBytes
+    }
+
+    private fun applyPadding(plaintext: ByteArray): ByteArray {
+        if (paddingBucketBytes <= 0) {
+            return plaintext
+        }
+        val rawLen = 4 + plaintext.size
+        val bucket = paddingBucketBytes
+        val target = ((maxOf(1, rawLen) + bucket - 1) / bucket) * bucket
+        val out = ByteArray(target)
+        ByteBuffer.wrap(out, 0, 4).order(ByteOrder.BIG_ENDIAN).putInt(plaintext.size)
+        System.arraycopy(plaintext, 0, out, 4, plaintext.size)
+        val padLen = target - rawLen
+        if (padLen > 0) {
+            val pad = ByteArray(padLen)
+            rng.nextBytes(pad)
+            System.arraycopy(pad, 0, out, rawLen, padLen)
+        }
+        return out
+    }
+
+    private fun stripPadding(inner: ByteArray): ByteArray {
+        if (paddingBucketBytes <= 0) {
+            return inner
+        }
+        if (inner.size < 4) {
+            throw SecurityException("Padded AEAD payload too short.")
+        }
+        val realLen = ByteBuffer.wrap(inner, 0, 4).order(ByteOrder.BIG_ENDIAN).int
+        if (realLen < 0 || realLen > inner.size - 4) {
+            throw SecurityException("Invalid padded AEAD payload length.")
+        }
+        return inner.copyOfRange(4, 4 + realLen)
+    }
+
+    companion object {
+        const val MAX_PADDING_BUCKET_BYTES: Int = 4_096
+        const val DEFAULT_REKEY_MAX_BYTES: Long = 268_435_456L
+        const val DEFAULT_REKEY_MAX_PACKETS: Long = 1_000_000L
+
+        private val rng = SecureRandom()
+
+        fun supportedCipherSuites(): List<CipherSuite> {
+            val out = mutableListOf(CipherSuite.XChaCha20Poly1305)
+            if (isCipherAvailable(CipherSuite.Aes256Gcm)) {
+                out.add(CipherSuite.Aes256Gcm)
+            }
+            if (isCipherAvailable(CipherSuite.Aegis256)) {
+                out.add(CipherSuite.Aegis256)
+            }
+            return out
+        }
+
+        fun isCipherAvailable(suite: CipherSuite): Boolean = when (suite) {
+            CipherSuite.XChaCha20Poly1305 -> true
+            CipherSuite.Aes256Gcm -> Aes256GcmAead.isAvailable
+            CipherSuite.Aegis256 -> false
+        }
+
+        /**
+         * Keyed BLAKE2b matching PHP libsodium `sodium_crypto_generichash($msg, $key, $outLenBytes)`.
+         */
+        fun keyedBlake2b(message: ByteArray, key: ByteArray, outLenBytes: Int): ByteArray {
+            require(outLenBytes in 1..64) { "Invalid BLAKE2b output length: $outLenBytes." }
+            val blake = Blake2bDigest(key, outLenBytes, null, null)
+            blake.update(message, 0, message.size)
+            val out = ByteArray(outLenBytes)
+            blake.doFinal(out, 0)
+            return out
+        }
     }
 }
 
@@ -240,21 +440,67 @@ class SessionHandshake(
     private val identity: DeviceIdentity,
     private val trustStore: TrustStore,
     private val isServer: Boolean,
+    preferredCiphers: List<CipherSuite>? = null,
+    val paddingBucketBytes: Int = 0,
 ) {
     private val kxPriv: X25519PrivateKeyParameters = X25519PrivateKeyParameters(rng)
     private val kxPub: ByteArray = kxPriv.generatePublicKey().encoded
     private val nonceSalt: ByteArray = ByteArray(16).also { rng.nextBytes(it) }
+    private val preferredCiphers: List<CipherSuite>?
+
+    init {
+        require(paddingBucketBytes in 0..SecureSession.MAX_PADDING_BUCKET_BYTES) {
+            "Padding bucket must be between 0 and ${SecureSession.MAX_PADDING_BUCKET_BYTES} bytes."
+        }
+        if (preferredCiphers != null) {
+            val filtered = mutableListOf<CipherSuite>()
+            for (suite in preferredCiphers) {
+                if (SecureSession.isCipherAvailable(suite) && suite !in filtered) {
+                    filtered.add(suite)
+                }
+            }
+            require(filtered.isNotEmpty()) {
+                "At least one locally supported CipherSuite must be provided."
+            }
+            this.preferredCiphers = filtered
+        } else {
+            this.preferredCiphers = null
+        }
+    }
 
     fun createHello(): JSONObject {
         val role = if (isServer) "server" else "client"
-        val transcript = helloTranscript(role, identity.publicKey, kxPub, nonceSalt)
-        val sig = identity.sign(transcript)
         val enc = Base64.getEncoder()
+        if (preferredCiphers == null && paddingBucketBytes == 0) {
+            val transcript = helloTranscript(role, identity.publicKey, kxPub, nonceSalt)
+            val sig = identity.sign(transcript)
+            return JSONObject()
+                .put("role", role)
+                .put("ed25519_pub", enc.encodeToString(identity.publicKey))
+                .put("x25519_pub", enc.encodeToString(kxPub))
+                .put("salt", enc.encodeToString(nonceSalt))
+                .put("sig", enc.encodeToString(sig))
+        }
+
+        val ciphers = preferredCiphers ?: listOf(CipherSuite.XChaCha20Poly1305)
+        val cipherNames = ciphers.map { it.wireName }
+        val transcript = helloTranscriptV2(
+            role = role,
+            edPub = identity.publicKey,
+            kxPub = kxPub,
+            salt = nonceSalt,
+            cipherNames = cipherNames,
+            paddingBucketBytes = paddingBucketBytes,
+        )
+        val sig = identity.sign(transcript)
         return JSONObject()
+            .put("hs_version", 2)
             .put("role", role)
             .put("ed25519_pub", enc.encodeToString(identity.publicKey))
             .put("x25519_pub", enc.encodeToString(kxPub))
             .put("salt", enc.encodeToString(nonceSalt))
+            .put("ciphers", JSONArray(cipherNames))
+            .put("padding_bucket", paddingBucketBytes)
             .put("sig", enc.encodeToString(sig))
     }
 
@@ -266,10 +512,18 @@ class SessionHandshake(
         }
 
         val dec = Base64.getDecoder()
-        val peerEdPub = dec.decode(peerHello.getString("ed25519_pub"))
-        val peerKxPub = dec.decode(peerHello.getString("x25519_pub"))
-        val peerSalt = dec.decode(peerHello.getString("salt"))
-        val peerSig = dec.decode(peerHello.getString("sig"))
+        val peerEdPub: ByteArray
+        val peerKxPub: ByteArray
+        val peerSalt: ByteArray
+        val peerSig: ByteArray
+        try {
+            peerEdPub = dec.decode(peerHello.getString("ed25519_pub"))
+            peerKxPub = dec.decode(peerHello.getString("x25519_pub"))
+            peerSalt = dec.decode(peerHello.getString("salt"))
+            peerSig = dec.decode(peerHello.getString("sig"))
+        } catch (e: Exception) {
+            throw SecurityException("Malformed handshake payload.", e)
+        }
 
         if (peerKxPub.size != 32 || peerSalt.size != 16 || peerEdPub.size != 32 || peerSig.size != 64) {
             throw SecurityException("Invalid ephemeral handshake lengths.")
@@ -281,9 +535,72 @@ class SessionHandshake(
             throw SecurityException("Peer '$peerId' is not trusted or has been revoked.")
         }
 
-        val transcript = helloTranscript(expectedPeerRole, peerEdPub, peerKxPub, peerSalt)
-        if (!DeviceIdentity.verify(transcript, peerSig, peerEdPub)) {
-            throw SecurityException("Peer handshake signature verification failed.")
+        val peerVersion = peerHello.optInt("hs_version", 1)
+        val negotiatedCipher: CipherSuite
+        val negotiatedPadding: Int
+
+        when (peerVersion) {
+            2 -> {
+                val rawCiphers = peerHello.optJSONArray("ciphers")
+                if (rawCiphers == null || rawCiphers.length() == 0) {
+                    throw SecurityException("V2 handshake missing cipher list.")
+                }
+                val peerCipherNames = mutableListOf<String>()
+                val peerCiphers = mutableListOf<CipherSuite>()
+                for (i in 0 until rawCiphers.length()) {
+                    val name = rawCiphers.get(i).toString()
+                    peerCipherNames.add(name)
+                    val parsed = CipherSuite.fromWireName(name)
+                    if (parsed != null && parsed !in peerCiphers) {
+                        peerCiphers.add(parsed)
+                    }
+                }
+                val peerPadding = peerHello.optInt("padding_bucket", 0)
+                if (peerPadding !in 0..SecureSession.MAX_PADDING_BUCKET_BYTES) {
+                    throw SecurityException("Invalid peer padding bucket.")
+                }
+
+                val transcript = helloTranscriptV2(
+                    role = expectedPeerRole,
+                    edPub = peerEdPub,
+                    kxPub = peerKxPub,
+                    salt = peerSalt,
+                    cipherNames = peerCipherNames,
+                    paddingBucketBytes = peerPadding,
+                )
+                if (!DeviceIdentity.verify(transcript, peerSig, peerEdPub)) {
+                    throw SecurityException("Peer handshake signature verification failed.")
+                }
+
+                val localCiphers = preferredCiphers ?: listOf(CipherSuite.XChaCha20Poly1305)
+                val serverOrder = if (isServer) localCiphers else peerCiphers
+                val clientOrder = if (isServer) peerCiphers else localCiphers
+
+                negotiatedCipher = serverOrder.firstOrNull { candidate ->
+                    candidate in clientOrder && SecureSession.isCipherAvailable(candidate)
+                } ?: throw SecurityException("No mutually supported AEAD cipher suite.")
+
+                negotiatedPadding = if (preferredCiphers != null || paddingBucketBytes > 0) {
+                    maxOf(paddingBucketBytes, peerPadding)
+                } else {
+                    0
+                }
+            }
+
+            1 -> {
+                val transcript = helloTranscript(expectedPeerRole, peerEdPub, peerKxPub, peerSalt)
+                if (!DeviceIdentity.verify(transcript, peerSig, peerEdPub)) {
+                    throw SecurityException("Peer handshake signature verification failed.")
+                }
+                val localCiphers = preferredCiphers ?: listOf(CipherSuite.XChaCha20Poly1305)
+                if (CipherSuite.XChaCha20Poly1305 !in localCiphers) {
+                    throw SecurityException("Legacy V1 peer requires xchacha20-poly1305.")
+                }
+                negotiatedCipher = CipherSuite.XChaCha20Poly1305
+                negotiatedPadding = 0
+            }
+
+            else -> throw SecurityException("Unsupported handshake version: $peerVersion.")
         }
 
         val shared = ByteArray(32)
@@ -317,17 +634,34 @@ class SessionHandshake(
             txDirTag = txDir,
             rxDirTag = rxDir,
             allowOutOfOrderWindow = allowOutOfOrderWindow,
+            cipherSuite = negotiatedCipher,
+            paddingBucketBytes = negotiatedPadding,
         )
     }
 
     companion object {
         private const val TRANSCRIPT_DOMAIN = "RIGMESH-HS-V1"
+        private const val TRANSCRIPT_DOMAIN_V2 = "RIGMESH-HS-V2"
         private val rng = SecureRandom()
 
         fun helloTranscript(role: String, edPub: ByteArray, kxPub: ByteArray, salt: ByteArray): ByteArray {
             val prefix = "$TRANSCRIPT_DOMAIN|$role|".toByteArray(StandardCharsets.US_ASCII)
             val bar = byteArrayOf('|'.code.toByte())
             return prefix + edPub + bar + kxPub + bar + salt
+        }
+
+        fun helloTranscriptV2(
+            role: String,
+            edPub: ByteArray,
+            kxPub: ByteArray,
+            salt: ByteArray,
+            cipherNames: List<String>,
+            paddingBucketBytes: Int,
+        ): ByteArray {
+            val prefix = "$TRANSCRIPT_DOMAIN_V2|$role|".toByteArray(StandardCharsets.US_ASCII)
+            val bar = byteArrayOf('|'.code.toByte())
+            val tail = "|${cipherNames.joinToString(",")}|$paddingBucketBytes".toByteArray(StandardCharsets.US_ASCII)
+            return prefix + edPub + bar + kxPub + bar + salt + tail
         }
     }
 }
