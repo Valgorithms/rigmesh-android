@@ -312,6 +312,7 @@ data class VpnTunnelConfig(
     val mtu: Int = 1280,
     val excludedPackages: List<String> = emptyList(),
     val allowMetered: Boolean = false,
+    val routes: List<String> = listOf("0.0.0.0/0", "::/0"),
 ) {
     init {
         require(IpRangeMatcher.isValidCidr(interfaceAddressCidr)) {
@@ -320,6 +321,11 @@ data class VpnTunnelConfig(
         require(mtu in 576..9000) { "VPN MTU out of valid bounds: $mtu." }
         for (dns in dnsServers) {
             require(IpRangeMatcher.isIpLiteral(dns)) { "VPN DNS server must be a valid IP literal." }
+        }
+        for (route in routes) {
+            require(IpRangeMatcher.isValidCidr(route)) {
+                "Invalid VPN route CIDR: $route."
+            }
         }
     }
 }

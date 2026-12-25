@@ -11,6 +11,7 @@ import android.content.res.Configuration
 import android.media.MediaFormat
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -51,6 +52,12 @@ import org.valgorithms.rigmesh.bsm.BsmOperatorClient
 import org.valgorithms.rigmesh.bsm.BsmPanelSnapshot
 import org.valgorithms.rigmesh.bsm.BsmRegionState
 import org.valgorithms.rigmesh.hardware.AndroidHardwareDiscovery
+import org.valgorithms.rigmesh.network.LocalSocks5Server
+import org.valgorithms.rigmesh.network.NetworkRouteKind
+import org.valgorithms.rigmesh.network.NetworkTunnelClient
+import org.valgorithms.rigmesh.network.Socks5Codec
+import org.valgorithms.rigmesh.network.TrafficProfile
+import org.valgorithms.rigmesh.network.VpnPacketCodec
 import org.valgorithms.rigmesh.peripherals.PeripheralRemoteClient
 import org.valgorithms.rigmesh.peripherals.TouchGamepadMapper
 import org.valgorithms.rigmesh.policy.MobileSharePolicy
@@ -62,6 +69,7 @@ import org.valgorithms.rigmesh.security.TrustStore
 import org.valgorithms.rigmesh.service.RigmeshHostStreamService
 import org.valgorithms.rigmesh.service.RigmeshInputAccessibilityService
 import org.valgorithms.rigmesh.service.RigmeshNodeService
+import org.valgorithms.rigmesh.service.RigmeshVpnService
 import org.valgorithms.rigmesh.stream.AnnexBParser
 import org.valgorithms.rigmesh.stream.EncodedMediaFrame
 import org.valgorithms.rigmesh.stream.HardwareVideoDecoder
@@ -82,7 +90,12 @@ import org.valgorithms.rigmesh.wan.DiscoveredLanPeer
 import org.valgorithms.rigmesh.wan.LanPairingClient
 import org.valgorithms.rigmesh.wan.LanPairingCrypto
 import org.valgorithms.rigmesh.wan.WanInviteClient
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -95,6 +108,9 @@ class MainActivity : AppCompatActivity() {
     private val decoderLock = Any()
     @Volatile private var activeUdpClient: AndroidUdpTransportClient? = null
     @Volatile private var activeUdpEndpoint: String? = null
+    @Volatile private var activeProxyTunnelClient: NetworkTunnelClient? = null
+    @Volatile private var activeSocksServer: LocalSocks5Server? = null
+    @Volatile private var pendingVpnStart: Triple<String, Int, Boolean>? = null
     @Volatile private var activePeripheralClient: PeripheralRemoteClient? = null
     @Volatile private var activeStreamClient: StreamReceiverClient? = null
     @Volatile private var activeStreamSessionId: String? = null
@@ -141,6 +157,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnScaleFullscreen: Button
     private lateinit var tvPhoneHostStatus: TextView
     private lateinit var btnTogglePhoneShare: Button
+    private lateinit var tvNetStatus: TextView
+    private lateinit var btnToggleSocksProxy: Button
+    private lateinit var btnToggleVpn: Button
     private lateinit var tvBsmStatus: TextView
     private lateinit var tvBsmHeadroom: TextView
     private lateinit var btnBsmRefresh: Button
@@ -174,6 +193,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val vpnPrepareLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val pending = pendingVpnStart
+        pendingVpnStart = null
+        if (result.resultCode == Activity.RESULT_OK && pending != null) {
+            startRigmeshVpnService(pending.first, pending.second, pending.third)
+        } else {
+            Toast.makeText(this, "VPN permission canceled.", Toast.LENGTH_SHORT).show()
+            refreshNetworkUi("VPN permission canceled.")
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -194,6 +226,12 @@ class MainActivity : AppCompatActivity() {
         val etHost = findViewById<TextInputEditText>(R.id.etHostAddress)
         val etInvite = findViewById<TextInputEditText>(R.id.etInviteCode)
         val btnOffload = findViewById<Button>(R.id.btnOffloadTest)
+        tvNetStatus = findViewById(R.id.tvNetStatus)
+        val etNetworkPort = findViewById<TextInputEditText>(R.id.etNetworkPort)
+        val swNetworkTls = findViewById<SwitchMaterial>(R.id.swNetworkTls)
+        val btnNetSelfTest = findViewById<Button>(R.id.btnNetSelfTest)
+        btnToggleSocksProxy = findViewById(R.id.btnToggleSocksProxy)
+        btnToggleVpn = findViewById(R.id.btnToggleVpn)
         val btnRedeemInvite = findViewById<Button>(R.id.btnRedeemInvite)
         val btnConnectStream = findViewById<Button>(R.id.btnConnectStream)
         mainScrollView = findViewById(R.id.mainScrollView)
@@ -943,10 +981,138 @@ class MainActivity : AppCompatActivity() {
             viewTouchpad.text = "Remote Touchpad (inactive until connected)"
             Thread {
                 disconnectRemoteSession()
+                stopNetworkSessions()
                 runOnUiThread {
                     tvStream.text = "Disconnected and sent release-all."
+                    refreshNetworkUi("Network tunnel, proxy, and VPN stopped.")
                 }
             }.start()
+        }
+
+        RigmeshVpnService.onStateChanged = { _, message ->
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    refreshNetworkUi(PrivacySanitizer.sanitizeString(message))
+                }
+            }
+        }
+        refreshNetworkUi(null)
+
+        swNetworkTls.setOnCheckedChangeListener { _, checked ->
+            val currentText = etNetworkPort.text?.toString()?.trim().orEmpty()
+            if (checked && currentText == "45130") {
+                etNetworkPort.setText("45131")
+            } else if (!checked && currentText == "45131") {
+                etNetworkPort.setText("45130")
+            }
+        }
+
+        btnNetSelfTest.setOnClickListener {
+            val host = extractHostOnly(etHost.text?.toString().orEmpty())
+            val useTls = swNetworkTls.isChecked
+            val defaultPort = if (useTls) 45131 else 45130
+            val port = etNetworkPort.text?.toString()?.trim()?.toIntOrNull() ?: defaultPort
+            if (host.isEmpty() || port !in 1..65_535) {
+                tvNetStatus.text = "Enter a valid paired host above and network port (1..65535)."
+                return@setOnClickListener
+            }
+            val currentTrust = store.loadTrustStore()
+            if (currentTrust.allPeers().none { !it.revoked }) {
+                tvNetStatus.text = "Pair with a PC host before running the network self-test."
+                return@setOnClickListener
+            }
+            btnNetSelfTest.isEnabled = false
+            tvNetStatus.text = "Running live network self-test (port $port, TLS=$useTls)..."
+            Thread {
+                val report = runLiveNetworkSelfTest(identity, currentTrust, host, port, useTls)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    btnNetSelfTest.isEnabled = true
+                    tvNetStatus.text = report
+                }
+            }.start()
+        }
+
+        btnToggleSocksProxy.setOnClickListener {
+            if (activeSocksServer != null) {
+                Thread {
+                    stopSocksProxyOnly()
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            refreshNetworkUi("Local SOCKS5 exit proxy stopped.")
+                        }
+                    }
+                }.start()
+                return@setOnClickListener
+            }
+            val host = extractHostOnly(etHost.text?.toString().orEmpty())
+            val useTls = swNetworkTls.isChecked
+            val defaultPort = if (useTls) 45131 else 45130
+            val port = etNetworkPort.text?.toString()?.trim()?.toIntOrNull() ?: defaultPort
+            if (host.isEmpty() || port !in 1..65_535) {
+                tvNetStatus.text = "Enter a valid paired host above and network port (1..65535)."
+                return@setOnClickListener
+            }
+            val currentTrust = store.loadTrustStore()
+            if (currentTrust.allPeers().none { !it.revoked }) {
+                tvNetStatus.text = "Pair with a PC host before starting the exit proxy."
+                return@setOnClickListener
+            }
+            btnToggleSocksProxy.isEnabled = false
+            tvNetStatus.text = "Connecting encrypted tunnel for local SOCKS5 proxy (:10808)..."
+            Thread {
+                var client: NetworkTunnelClient? = null
+                var socks: LocalSocks5Server? = null
+                val msg = try {
+                    val profile = if (useTls) TrafficProfile.PublicWifi else TrafficProfile.DirectLan
+                    client = NetworkTunnelClient(identity, currentTrust, profile = profile)
+                    client.connect(host = host, port = port, useOuterTls = useTls)
+                    socks = LocalSocks5Server(client, bindHost = "127.0.0.1", bindPort = 10_808)
+                    val bound = socks.start()
+                    activeProxyTunnelClient = client
+                    activeSocksServer = socks
+                    "SOCKS5 exit proxy active on 127.0.0.1:$bound (cipher=${client.activeCipherSuite()?.wireName ?: "unknown"}, pad=${client.activePaddingBucketBytes()}B, TLS=$useTls) [measured, android]"
+                } catch (e: Exception) {
+                    runCatching { socks?.close() }
+                    runCatching { client?.close() }
+                    "SOCKS5 proxy failed: ${PrivacySanitizer.sanitizeString(e.message ?: "error")}"
+                }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    btnToggleSocksProxy.isEnabled = true
+                    refreshNetworkUi(msg)
+                }
+            }.start()
+        }
+
+        btnToggleVpn.setOnClickListener {
+            if (RigmeshVpnService.activeInstance?.currentState()?.running == true) {
+                val stopIntent = Intent(this, RigmeshVpnService::class.java).apply {
+                    action = RigmeshVpnService.ACTION_STOP
+                }
+                startService(stopIntent)
+                refreshNetworkUi("Stopping Android VPN...")
+                return@setOnClickListener
+            }
+            val host = extractHostOnly(etHost.text?.toString().orEmpty())
+            val useTls = swNetworkTls.isChecked
+            val defaultPort = if (useTls) 45131 else 45130
+            val port = etNetworkPort.text?.toString()?.trim()?.toIntOrNull() ?: defaultPort
+            if (host.isEmpty() || port !in 1..65_535) {
+                tvNetStatus.text = "Enter a valid paired host above and network port (1..65535)."
+                return@setOnClickListener
+            }
+            if (store.loadTrustStore().allPeers().none { !it.revoked }) {
+                tvNetStatus.text = "Pair with a PC host before starting Android VPN."
+                return@setOnClickListener
+            }
+            val prepareIntent = VpnService.prepare(this)
+            if (prepareIntent != null) {
+                pendingVpnStart = Triple(host, port, useTls)
+                vpnPrepareLauncher.launch(prepareIntent)
+            } else {
+                startRigmeshVpnService(host, port, useTls)
+            }
         }
 
         btnOffload.setOnClickListener {
@@ -1860,11 +2026,286 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
+    private fun extractHostOnly(rawEndpoint: String): String {
+        val trimmed = rawEndpoint.trim()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.startsWith('[')) {
+            val close = trimmed.indexOf(']')
+            return if (close > 1) trimmed.substring(1, close) else ""
+        }
+        val firstColon = trimmed.indexOf(':')
+        val lastColon = trimmed.lastIndexOf(':')
+        return if (firstColon > 0 && firstColon == lastColon) {
+            trimmed.substring(0, lastColon).trim()
+        } else {
+            trimmed
+        }
+    }
+
+    private fun startRigmeshVpnService(host: String, port: Int, useTls: Boolean) {
+        val intent = Intent(this, RigmeshVpnService::class.java).apply {
+            action = RigmeshVpnService.ACTION_START
+            putExtra(RigmeshVpnService.EXTRA_HOST, host)
+            putExtra(RigmeshVpnService.EXTRA_PORT, port)
+            putExtra(RigmeshVpnService.EXTRA_USE_TLS, useTls)
+            putExtra(
+                RigmeshVpnService.EXTRA_PROFILE,
+                (if (useTls) TrafficProfile.PublicWifi else TrafficProfile.DirectLan).wireName,
+            )
+            putExtra(RigmeshVpnService.EXTRA_EXIT_PEER_ID, "paired-host")
+            putExtra(RigmeshVpnService.EXTRA_SCOPED_TEST_ONLY, true)
+        }
+        startService(intent)
+        refreshNetworkUi("Starting scoped Android VPN (route 93.184.216.34/32)...")
+    }
+
+    private fun stopSocksProxyOnly() {
+        val socks = activeSocksServer
+        val client = activeProxyTunnelClient
+        activeSocksServer = null
+        activeProxyTunnelClient = null
+        runCatching { socks?.close() }
+        runCatching { client?.close() }
+    }
+
+    private fun stopNetworkSessions() {
+        stopSocksProxyOnly()
+        runCatching {
+            val stopIntent = Intent(this, RigmeshVpnService::class.java).apply {
+                action = RigmeshVpnService.ACTION_STOP
+            }
+            startService(stopIntent)
+        }
+    }
+
+    private fun refreshNetworkUi(statusOverride: String?) {
+        if (!::tvNetStatus.isInitialized || !::btnToggleSocksProxy.isInitialized || !::btnToggleVpn.isInitialized) {
+            return
+        }
+        val socksRunning = activeSocksServer != null
+        val vpnRunning = RigmeshVpnService.activeInstance?.currentState()?.running == true
+        btnToggleSocksProxy.text = getString(
+            if (socksRunning) R.string.net_btn_socks_stop else R.string.net_btn_socks_start,
+        )
+        btnToggleVpn.text = getString(
+            if (vpnRunning) R.string.net_btn_vpn_stop else R.string.net_btn_vpn_start,
+        )
+        if (statusOverride != null) {
+            tvNetStatus.text = statusOverride
+        }
+    }
+
+    private fun buildIpv4TcpPacket(srcIp: String, dstIp: String, srcPort: Int, dstPort: Int): ByteArray {
+        val pkt = ByteArray(40)
+        pkt[0] = 0x45.toByte() // IPv4, IHL=5 (20 bytes)
+        pkt[2] = 0x00.toByte()
+        pkt[3] = 40.toByte()
+        pkt[8] = 64.toByte() // TTL
+        pkt[9] = 6.toByte() // TCP
+        val src = InetAddress.getByName(srcIp).address
+        val dst = InetAddress.getByName(dstIp).address
+        System.arraycopy(src, 0, pkt, 12, 4)
+        System.arraycopy(dst, 0, pkt, 16, 4)
+        pkt[20] = ((srcPort ushr 8) and 0xFF).toByte()
+        pkt[21] = (srcPort and 0xFF).toByte()
+        pkt[22] = ((dstPort ushr 8) and 0xFF).toByte()
+        pkt[23] = (dstPort and 0xFF).toByte()
+        pkt[32] = 0x50.toByte() // TCP data offset 5 (20 bytes)
+        pkt[33] = 0x02.toByte() // SYN
+        pkt[34] = 0xFF.toByte()
+        pkt[35] = 0xFF.toByte()
+        return pkt
+    }
+
+    private fun socks5Probe(port: Int, host: String, targetPort: Int, httpHead: Boolean): Pair<Byte, String> {
+        Socket().use { sock ->
+            sock.soTimeout = 5_000
+            sock.connect(InetSocketAddress("127.0.0.1", port), 3_000)
+            val inp = sock.getInputStream()
+            val out = sock.getOutputStream()
+            out.write(byteArrayOf(0x05, 0x01, 0x00))
+            out.flush()
+            val methodResp = ByteArray(2)
+            var pos = 0
+            while (pos < 2) {
+                val n = inp.read(methodResp, pos, 2 - pos)
+                if (n < 0) return (-1).toByte() to "EOF greeting"
+                pos += n
+            }
+            if (methodResp[0] != 0x05.toByte() || methodResp[1] != 0x00.toByte()) {
+                return (-1).toByte() to "Auth rejected"
+            }
+
+            val req = ByteArrayOutputStream()
+            req.write(0x05)
+            req.write(0x01)
+            req.write(0x00)
+            val ipLiteral = host.matches(Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$"))
+            if (ipLiteral) {
+                req.write(Socks5Codec.ATYP_IPV4.toInt())
+                req.write(InetAddress.getByName(host).address)
+            } else {
+                val domainBytes = host.toByteArray(StandardCharsets.US_ASCII)
+                req.write(Socks5Codec.ATYP_DOMAIN.toInt())
+                req.write(domainBytes.size)
+                req.write(domainBytes)
+            }
+            req.write((targetPort ushr 8) and 0xFF)
+            req.write(targetPort and 0xFF)
+            out.write(req.toByteArray())
+            out.flush()
+
+            val replyHead = ByteArray(10)
+            var rpos = 0
+            while (rpos < 10) {
+                val n = inp.read(replyHead, rpos, 10 - rpos)
+                if (n < 0) return (-1).toByte() to "EOF reply"
+                rpos += n
+            }
+            val code = replyHead[1]
+            if (code != Socks5Codec.REPLY_SUCCEEDED || !httpHead) {
+                return code to "reply=0x${(code.toInt() and 0xFF).toString(16)}"
+            }
+            val httpReq = "HEAD / HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n"
+                .toByteArray(StandardCharsets.US_ASCII)
+            out.write(httpReq)
+            out.flush()
+            val buf = ByteArray(256)
+            val n = inp.read(buf)
+            val firstLine = if (n > 0) {
+                String(buf, 0, n, StandardCharsets.US_ASCII).lineSequence().firstOrNull().orEmpty().trim()
+            } else {
+                "empty response"
+            }
+            return code to PrivacySanitizer.sanitizeString(firstLine.take(60))
+        }
+    }
+
+    private fun runLiveNetworkSelfTest(
+        identity: DeviceIdentity,
+        trustStore: TrustStore,
+        host: String,
+        port: Int,
+        useTls: Boolean,
+    ): String {
+        val lines = mutableListOf<String>()
+        val profile = if (useTls) TrafficProfile.PublicWifi else TrafficProfile.DirectLan
+        val client = NetworkTunnelClient(identity, trustStore, profile = profile)
+        var socks: LocalSocks5Server? = null
+        return try {
+            val t0 = System.nanoTime()
+            client.connect(host = host, port = port, useOuterTls = useTls)
+            val hsMs = (System.nanoTime() - t0) / 1_000_000.0
+            lines.add(
+                "Handshake OK (TLS=$useTls, cipher=${client.activeCipherSuite()?.wireName ?: "?"}, " +
+                    "pad=${client.activePaddingBucketBytes()}B, ${"%.1f".format(hsMs)} ms)",
+            )
+
+            // 1) 76 KB loopback echo test.
+            val payload = ByteArray(76 * 1024) { idx -> ((idx * 31 + 17) and 0xFF).toByte() }
+            val echoStream = client.openStream(NetworkRouteKind.Loopback, routeId = "echo")
+            val tEcho0 = System.nanoTime()
+            echoStream.write(payload)
+            val echoed = ByteArrayOutputStream(payload.size)
+            while (echoed.size() < payload.size) {
+                val chunk = echoStream.read(5_000L) ?: break
+                echoed.write(chunk)
+            }
+            val echoMs = (System.nanoTime() - tEcho0) / 1_000_000.0
+            echoStream.close()
+            val echoBytes = echoed.toByteArray()
+            val echoOk = echoBytes.contentEquals(payload)
+            val mbps = if (echoMs > 0.0) ((payload.size * 8.0 * 2.0) / (echoMs / 1000.0)) / 1_000_000.0 else 0.0
+            lines.add(
+                if (echoOk) {
+                    "Echo 76KB OK (${"%.1f".format(echoMs)} ms, ${"%.2f".format(mbps)} Mbps)"
+                } else {
+                    "Echo 76KB MISMATCH (got ${echoBytes.size}B)"
+                },
+            )
+
+            // 2) Live directional forward-secret rekey check.
+            val beforeEpoch = client.currentRekeyEpoch()
+            client.triggerRekey()
+            val rekeyStream = client.openStream(NetworkRouteKind.Loopback, routeId = "echo")
+            val probe = "post-rekey-ok".toByteArray(StandardCharsets.US_ASCII)
+            rekeyStream.write(probe)
+            val probeOut = ByteArrayOutputStream()
+            while (probeOut.size() < probe.size) {
+                val chunk = rekeyStream.read(3_000L) ?: break
+                probeOut.write(chunk)
+            }
+            rekeyStream.close()
+            val waitDeadline = System.currentTimeMillis() + 2_000L
+            while (client.currentRekeyEpoch() <= beforeEpoch && System.currentTimeMillis() < waitDeadline) {
+                Thread.sleep(25L)
+            }
+            val afterEpoch = client.currentRekeyEpoch()
+            val rekeyOk = probeOut.toByteArray().contentEquals(probe) && afterEpoch > beforeEpoch
+            lines.add("Rekey: epoch $beforeEpoch -> $afterEpoch (${if (rekeyOk) "OK" else "FAILED"})")
+
+            // 3) SOCKS5 SSRF + optional egress check.
+            socks = LocalSocks5Server(client, bindHost = "127.0.0.1", bindPort = 0)
+            val socksPort = socks.start()
+            val (ssrfCode, ssrfDetail) = socks5Probe(socksPort, "169.254.169.254", 80, httpHead = false)
+            lines.add(
+                "SOCKS5 SSRF guard: " +
+                    if (ssrfCode == Socks5Codec.REPLY_NOT_ALLOWED) "BLOCKED (0x02 OK)" else "UNEXPECTED ($ssrfDetail)",
+            )
+            val (egressCode, egressDetail) = socks5Probe(socksPort, "example.com", 80, httpHead = true)
+            lines.add(
+                "SOCKS5 egress: " +
+                    if (egressCode == Socks5Codec.REPLY_SUCCEEDED) "OK ($egressDetail)"
+                    else if (egressCode == Socks5Codec.REPLY_NOT_ALLOWED) "policy_denied (proxy disabled)"
+                    else egressDetail,
+            )
+
+            // 4) Optional L3 VpnExit SSRF + public packet echo check.
+            try {
+                val vpnStream = client.openStream(NetworkRouteKind.VpnExit)
+                val ssrfPkt = buildIpv4TcpPacket("10.88.0.2", "169.254.169.254", 50_000, 443)
+                val pubPkt = buildIpv4TcpPacket("10.88.0.2", "93.184.216.34", 50_000, 443)
+                vpnStream.write(VpnPacketCodec.encode(ssrfPkt, 1280))
+                vpnStream.write(VpnPacketCodec.encode(pubPkt, 1280))
+                val received = mutableListOf<ByteArray>()
+                var carry = ByteArray(0)
+                val vpnDeadline = System.currentTimeMillis() + 3_000L
+                while (System.currentTimeMillis() < vpnDeadline) {
+                    val remain = (vpnDeadline - System.currentTimeMillis()).coerceAtLeast(50L)
+                    val chunk = vpnStream.read(minOf(remain, 500L)) ?: break
+                    val (pkts, rem) = VpnPacketCodec.drain(carry + chunk, 1280)
+                    carry = rem
+                    received.addAll(pkts)
+                    if (received.isNotEmpty() && carry.isEmpty()) break
+                }
+                vpnStream.close()
+                val gotPub = received.any { it.contentEquals(pubPkt) }
+                val gotSsrf = received.any { it.contentEquals(ssrfPkt) }
+                lines.add(
+                    "VpnExit: pub_echo=${if (gotPub) "OK" else "NO"}, ssrf_dropped=${if (!gotSsrf) "OK" else "LEAKED"}",
+                )
+            } catch (e: SecurityException) {
+                lines.add("VpnExit: disabled (${PrivacySanitizer.sanitizeString(e.message ?: "denied")})")
+            }
+
+            lines.add("Provenance: measured [android]")
+            lines.joinToString("\n")
+        } catch (e: Exception) {
+            lines.add("FAILED: ${PrivacySanitizer.sanitizeString(e.message ?: "error")}")
+            lines.joinToString("\n")
+        } finally {
+            runCatching { socks?.close() }
+            runCatching { client.close() }
+        }
+    }
+
     override fun onDestroy() {
         RigmeshHostStreamService.onStateChanged = null
+        RigmeshVpnService.onStateChanged = null
         updatePollFuture?.cancel(true)
         updatePollFuture = null
         disconnectRemoteSession()
+        stopNetworkSessions()
         hidSendExecutor.shutdownNow()
         feedbackExecutor.shutdownNow()
         super.onDestroy()
