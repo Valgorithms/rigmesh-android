@@ -357,3 +357,41 @@ class NoOpAndroidVpnBridge : AndroidVpnBridgeInterface {
 
     override fun state(): VpnBridgeState = VpnBridgeState(running = false, activeExitPeerId = null)
 }
+
+/**
+ * Deterministic in-memory AndroidVpnBridgeInterface for offline JVM unit tests.
+ */
+class InMemoryAndroidVpnBridge : AndroidVpnBridgeInterface {
+    private var running = false
+    private var activePeer: String? = null
+    private var tx = 0L
+    private var rx = 0L
+    var lastConfig: VpnTunnelConfig? = null
+        private set
+
+    override fun isSupported(): Boolean = true
+
+    override fun startTunnel(config: VpnTunnelConfig, exitPeerId: String): Boolean {
+        lastConfig = config
+        running = true
+        activePeer = exitPeerId
+        return true
+    }
+
+    fun recordTraffic(txBytes: Long, rxBytes: Long) {
+        tx += txBytes
+        rx += rxBytes
+    }
+
+    override fun stopTunnel() {
+        running = false
+        activePeer = null
+    }
+
+    override fun state(): VpnBridgeState = VpnBridgeState(
+        running = running,
+        activeExitPeerId = activePeer,
+        bytesTx = tx,
+        bytesRx = rx,
+    )
+}

@@ -42,7 +42,8 @@ object NetControlCodec {
 
     fun buildNetOpen(request: NetOpenRequest): Frame {
         val hasRouteId = !request.routeId.isNullOrBlank()
-        if (hasRouteId) {
+        val allowsZeroPort = hasRouteId || request.routeKind == NetworkRouteKind.VpnExit
+        if (allowsZeroPort) {
             require(request.port in 0..65_535) { "Invalid port: ${request.port}." }
         } else {
             require(request.port in 1..65_535) { "Invalid port: ${request.port}." }
@@ -71,7 +72,7 @@ object NetControlCodec {
             null
         }
         val port = frame.header.optInt("port", -1)
-        if (routeId != null) {
+        if (routeId != null || routeKind == NetworkRouteKind.VpnExit) {
             require(port in 0..65_535) { "Invalid port in net.open." }
         } else {
             require(port in 1..65_535) { "Invalid port in net.open." }

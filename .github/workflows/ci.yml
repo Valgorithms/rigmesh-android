@@ -34,3 +34,54 @@ jobs:
           echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
       - run: chmod +x gradlew
       - run: ./gradlew testDebugUnitTest assembleDebug
+
+  cross-runtime-interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: Valgorithms/rigmesh-network
+          path: .interop/rigmesh-network
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.6'
+          extensions: sodium, openssl
+          coverage: none
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install PHP rigmesh-network dependencies
+        working-directory: .interop/rigmesh-network
+        run: composer install --no-interaction --prefer-dist
+      - name: Ensure Android SDK 35 packages
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          test -n "${SDKMANAGER}"
+          (set +o pipefail; yes | "${SDKMANAGER}" --licenses >/dev/null)
+          "${SDKMANAGER}" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
+      - name: Run live Kotlin client <-> PHP 8.6 NetworkServer interop test
+        run: |
+          chmod +x gradlew
+          ./gradlew compileDebugUnitTestKotlin --no-daemon
+          php scripts/run-cross-runtime-interop.php "${GITHUB_WORKSPACE}/.interop/rigmesh-network" > /tmp/rigmesh-interop.json 2>/tmp/rigmesh-interop.err &
+          SERVER_PID=$!
+          trap 'kill ${SERVER_PID} 2>/dev/null || true' EXIT
+          for i in $(seq 1 50); do
+            if [ -s /tmp/rigmesh-interop.json ]; then
+              break
+            fi
+            sleep 0.1
+          done
+          test -s /tmp/rigmesh-interop.json
+          export RIGMESH_PHP_INTEROP_JSON="$(head -n 1 /tmp/rigmesh-interop.json)"
+          ./gradlew testDebugUnitTest --tests org.valgorithms.rigmesh.CrossRuntimePhpInteropTest --no-daemon --info
