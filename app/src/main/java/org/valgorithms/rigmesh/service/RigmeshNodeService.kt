@@ -11,6 +11,8 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
 import org.valgorithms.rigmesh.hardware.AndroidHardwareDiscovery
+import org.valgorithms.rigmesh.hardware.AndroidTelemetryProvider
+import org.valgorithms.rigmesh.hardware.SystemTelemetrySource
 import org.valgorithms.rigmesh.policy.MobileSharePolicy
 import org.valgorithms.rigmesh.security.PersistentNodeStore
 import org.valgorithms.rigmesh.updater.GitHubApkUpdater
@@ -53,6 +55,7 @@ class RigmeshNodeService : Service() {
                 snapshotProvider = { AndroidHardwareDiscovery.snapshotFromContext(applicationContext) },
                 trustStoreProvider = { store.loadTrustStore() },
                 updateTriggerHandler = { triggerBackgroundUpdateCheck(store, force = true) },
+                telemetryProvider = AndroidTelemetryProvider(SystemTelemetrySource(applicationContext)),
             )
             if (trustStore.allPeers().isNotEmpty()) {
                 try {

@@ -2,6 +2,7 @@ package org.valgorithms.rigmesh.vgpu
 
 import org.json.JSONArray
 import org.json.JSONObject
+import org.valgorithms.rigmesh.hardware.AndroidTelemetryProvider
 import org.valgorithms.rigmesh.hardware.HardwareSnapshot
 import org.valgorithms.rigmesh.policy.MobileSharePolicy
 import org.valgorithms.rigmesh.protocol.Frame
@@ -41,6 +42,7 @@ class AndroidWorkerServer(
     private val snapshotProvider: () -> HardwareSnapshot = { defaultOkSnapshot },
     private val trustStoreProvider: () -> TrustStore = { trustStore },
     private val updateTriggerHandler: (() -> JSONObject)? = null,
+    private val telemetryProvider: AndroidTelemetryProvider? = null,
 ) {
     private val shadowResources = ConcurrentHashMap<String, ByteArray>()
     private var serverSocket: ServerSocket? = null
@@ -135,6 +137,39 @@ class AndroidWorkerServer(
             "inventory" -> Frame(JSONObject().put("ok", true).put("inventory", inventoryProvider()))
             "capabilities" -> Frame(JSONObject().put("ok", true).put("profile", buildCapabilityProfile()))
             "pool_status" -> Frame(JSONObject().put("ok", true).put("pool", poolStatusProvider()))
+            "status" -> {
+                val header = JSONObject()
+                    .put("ok", true)
+                    .put("peer_id", identity.peerId)
+                    .put("os_env", "android")
+                    .put("running", running.get())
+                    .put("bound_port", boundPort)
+                    .put("shadow_resources", shadowResources.size)
+                    .put("pool", poolStatusProvider())
+                val telemetry = telemetryProvider?.snapshot()
+                if (telemetry != null) {
+                    header.put("android_telemetry", telemetry.toJson())
+                    header.put("provenance", telemetry.provenance)
+                } else {
+                    header.put("provenance", "untested")
+                }
+                Frame(PrivacySanitizer.sanitizeJson(header))
+            }
+            "metrics" -> {
+                val header = JSONObject()
+                    .put("ok", true)
+                    .put("peer_id", identity.peerId)
+                    .put("os_env", "android")
+                    .put("shadow_resources", shadowResources.size)
+                val telemetry = telemetryProvider?.snapshot()
+                if (telemetry != null) {
+                    header.put("android_telemetry", telemetry.toJson())
+                    header.put("provenance", telemetry.provenance)
+                } else {
+                    header.put("provenance", "untested")
+                }
+                Frame(PrivacySanitizer.sanitizeJson(header))
+            }
             "trigger_update" -> {
                 val res = updateTriggerHandler?.invoke()
                     ?: JSONObject().put("ok", true).put("action", "unsupported")
