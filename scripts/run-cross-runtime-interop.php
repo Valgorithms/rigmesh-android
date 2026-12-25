@@ -90,27 +90,12 @@ $loop->addPeriodicTimer(0.02, static function () use ($serverTun): void {
     }
 });
 
-// Safety timeout so CI can never hang forever (Gradle compile can exceed 60s on cold runners).
+// Safety timeout so CI can never hang forever (parent kills this process on exit).
 $loop->addTimer(300.0, static function () use ($loop, $server, $echo): void {
     $server->close();
     $echo->close();
     $loop->stop();
 });
-
-// Stop cleanly when parent closes stdin.
-$stdin = STDIN;
-if (is_resource($stdin) && DIRECTORY_SEPARATOR !== '\\') {
-    stream_set_blocking($stdin, false);
-    $loop->addReadStream($stdin, static function ($stream) use ($loop, $server, $echo): void {
-        $data = fread($stream, 64);
-        if ($data === '' || $data === false) {
-            $loop->removeReadStream($stream);
-            $server->close();
-            $echo->close();
-            $loop->stop();
-        }
-    });
-}
 
 $info = [
     'tcp_port' => (int) parse_url($tcpAddr, PHP_URL_PORT),
