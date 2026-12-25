@@ -90,8 +90,8 @@ $loop->addPeriodicTimer(0.02, static function () use ($serverTun): void {
     }
 });
 
-// Safety timeout so CI can never hang forever.
-$loop->addTimer(60.0, static function () use ($loop, $server, $echo): void {
+// Safety timeout so CI can never hang forever (Gradle compile can exceed 60s on cold runners).
+$loop->addTimer(300.0, static function () use ($loop, $server, $echo): void {
     $server->close();
     $echo->close();
     $loop->stop();
