@@ -26,4 +26,13 @@
     <string name="bsm_loading_action">Sending %1$s for %2$s...</string>
     <string name="bsm_loading_estop">Sending emergency stop (bsm.estop)...</string>
     <string name="bsm_stream_launching">Launching live Stream View over encrypted UDP (no CA cert)...</string>
+    <string name="net_section_title">Network Tunnel, Exit Proxy &amp; VPN</string>
+    <string name="net_status_idle">Ready. Uses the paired host above with outer TLS 1.3 + RIGMESH-HS-V2 AEAD.</string>
+    <string name="net_port_hint">Network Server Port (TLS 45131 / TCP 45130)</string>
+    <string name="net_tls_label">Outer TLS 1.3 + Public Wi-Fi Padding (256B)</string>
+    <string name="net_btn_selftest">Run Live Network Self-Test</string>
+    <string name="net_btn_socks_start">Start Local SOCKS5 Exit Proxy (:10808)</string>
+    <string name="net_btn_socks_stop">Stop Local SOCKS5 Exit Proxy</string>
+    <string name="net_btn_vpn_start">Start Android VPN (Scoped Safe Test)</string>
+    <string name="net_btn_vpn_stop">Stop Android VPN</string>
 </resources>
