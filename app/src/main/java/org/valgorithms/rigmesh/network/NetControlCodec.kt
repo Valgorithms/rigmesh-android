@@ -9,52 +9,52 @@ import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 
 data class NetOpenRequest(
-    val streamId: Long,
     val routeKind: NetworkRouteKind,
-    val targetHost: String?,
-    val targetPort: Int,
-    val protocol: String = "tcp",
+    val host: String = "",
+    val port: Int = 0,
     val routeId: String? = null,
 )
 
 data class NetReadyResponse(
-    val streamId: Long,
-    val boundPort: Int? = null,
-    val cipherSuite: CipherSuite? = null,
-    val activePathKind: NetworkPathKind? = null,
+    val routeId: String? = null,
 )
 
 data class NetErrorResponse(
-    val streamId: Long,
     val code: String,
     val error: String,
 )
 
 /**
- * Codec for RM01 network-sharing control frames (`net.open`, `net.ready`, `net.error`).
+ * Codec for RM01 network-sharing control frames wire-compatible with
+ * `Valgorithms\Rigmesh\Network\Protocol\NetControlFrame`:
+ *   - Inside RMX1 stream: `net.open`, `net.ready`, `net.error`
+ *   - Inside outer AEAD session: `net.mux`, `net.keepalive`, `net.keepalive_ack`, `net.rekey`, `net.rekey_ack`
  */
 object NetControlCodec {
     const val OP_NET_OPEN = "net.open"
     const val OP_NET_READY = "net.ready"
     const val OP_NET_ERROR = "net.error"
+    const val OP_NET_KEEPALIVE = "net.keepalive"
+    const val OP_NET_KEEPALIVE_ACK = "net.keepalive_ack"
+    const val OP_NET_REKEY = "net.rekey"
+    const val OP_NET_REKEY_ACK = "net.rekey_ack"
+    const val OP_NET_MUX = "net.mux"
 
     fun buildNetOpen(request: NetOpenRequest): Frame {
-        require(request.streamId in 1L..MuxFrame.MAX_UINT32) { "Invalid stream_id: ${request.streamId}." }
-        require(request.targetPort in 1..65_535) { "Invalid target_port: ${request.targetPort}." }
-        val proto = request.protocol.trim().lowercase()
-        require(proto == "tcp" || proto == "udp") { "Unsupported transport protocol: ${request.protocol}." }
+        val hasRouteId = !request.routeId.isNullOrBlank()
+        if (hasRouteId) {
+            require(request.port in 0..65_535) { "Invalid port: ${request.port}." }
+        } else {
+            require(request.port in 1..65_535) { "Invalid port: ${request.port}." }
+        }
 
         val hdr = JSONObject()
             .put("op", OP_NET_OPEN)
-            .put("stream_id", request.streamId)
-            .put("route_kind", request.routeKind.wireName)
-            .put("target_port", request.targetPort)
-            .put("protocol", proto)
-        if (!request.targetHost.isNullOrBlank()) {
-            hdr.put("target_host", request.targetHost.trim())
-        }
-        if (!request.routeId.isNullOrBlank()) {
-            hdr.put("route_id", PrivacySanitizer.sanitizeString(request.routeId))
+            .put("kind", request.routeKind.wireName)
+            .put("host", request.host.trim())
+            .put("port", request.port)
+        if (hasRouteId) {
+            hdr.put("route_id", PrivacySanitizer.sanitizeString(request.routeId!!))
         }
         return Frame(hdr)
     }
@@ -63,49 +63,36 @@ object NetControlCodec {
         require(frame.header.optString("op") == OP_NET_OPEN) {
             "Expected $OP_NET_OPEN frame, got '${frame.header.optString("op")}'."
         }
-        val streamId = frame.header.optLong("stream_id", -1L)
-        require(streamId in 1L..MuxFrame.MAX_UINT32) { "Invalid stream_id in net.open." }
-        val routeKind = NetworkRouteKind.fromWireName(frame.header.optString("route_kind"))
-            ?: throw IllegalArgumentException("Invalid route_kind in net.open.")
-        val targetPort = frame.header.optInt("target_port", -1)
-        require(targetPort in 1..65_535) { "Invalid target_port in net.open." }
-        val proto = frame.header.optString("protocol", "tcp").trim().lowercase()
-        require(proto == "tcp" || proto == "udp") { "Invalid protocol in net.open." }
-        val targetHost = if (frame.header.has("target_host") && !frame.header.isNull("target_host")) {
-            frame.header.optString("target_host").takeIf { it.isNotBlank() }
+        val routeKind = NetworkRouteKind.fromWireName(frame.header.optString("kind"))
+            ?: throw IllegalArgumentException("Invalid kind in net.open.")
+        val routeId = if (frame.header.has("route_id") && !frame.header.isNull("route_id")) {
+            frame.header.optString("route_id").trim().takeIf { it.isNotEmpty() }
         } else {
             null
         }
-        val routeId = if (frame.header.has("route_id") && !frame.header.isNull("route_id")) {
-            frame.header.optString("route_id").takeIf { it.isNotBlank() }
+        val port = frame.header.optInt("port", -1)
+        if (routeId != null) {
+            require(port in 0..65_535) { "Invalid port in net.open." }
         } else {
-            null
+            require(port in 1..65_535) { "Invalid port in net.open." }
+        }
+        val host = if (frame.header.has("host") && !frame.header.isNull("host")) {
+            frame.header.optString("host").trim()
+        } else {
+            ""
         }
         return NetOpenRequest(
-            streamId = streamId,
             routeKind = routeKind,
-            targetHost = targetHost,
-            targetPort = targetPort,
-            protocol = proto,
+            host = host,
+            port = port,
             routeId = routeId,
         )
     }
 
-    fun buildNetReady(response: NetReadyResponse): Frame {
-        require(response.streamId in 1L..MuxFrame.MAX_UINT32) { "Invalid stream_id: ${response.streamId}." }
-        val hdr = JSONObject()
-            .put("op", OP_NET_READY)
-            .put("ok", true)
-            .put("stream_id", response.streamId)
-        if (response.boundPort != null) {
-            require(response.boundPort in 1..65_535) { "Invalid bound_port: ${response.boundPort}." }
-            hdr.put("bound_port", response.boundPort)
-        }
-        if (response.cipherSuite != null) {
-            hdr.put("cipher_suite", response.cipherSuite.wireName)
-        }
-        if (response.activePathKind != null) {
-            hdr.put("active_path_kind", response.activePathKind.wireName)
+    fun buildNetReady(response: NetReadyResponse = NetReadyResponse()): Frame {
+        val hdr = JSONObject().put("op", OP_NET_READY)
+        if (!response.routeId.isNullOrBlank()) {
+            hdr.put("route_id", PrivacySanitizer.sanitizeString(response.routeId))
         }
         return Frame(hdr)
     }
@@ -114,38 +101,18 @@ object NetControlCodec {
         require(frame.header.optString("op") == OP_NET_READY) {
             "Expected $OP_NET_READY frame, got '${frame.header.optString("op")}'."
         }
-        val streamId = frame.header.optLong("stream_id", -1L)
-        require(streamId in 1L..MuxFrame.MAX_UINT32) { "Invalid stream_id in net.ready." }
-        val boundPort = if (frame.header.has("bound_port") && !frame.header.isNull("bound_port")) {
-            frame.header.optInt("bound_port").also { require(it in 1..65_535) }
+        val routeId = if (frame.header.has("route_id") && !frame.header.isNull("route_id")) {
+            PrivacySanitizer.sanitizeString(frame.header.optString("route_id").trim()).takeIf { it.isNotEmpty() }
         } else {
             null
         }
-        val cipher = if (frame.header.has("cipher_suite") && !frame.header.isNull("cipher_suite")) {
-            CipherSuite.fromWireName(frame.header.optString("cipher_suite"))
-        } else {
-            null
-        }
-        val path = if (frame.header.has("active_path_kind") && !frame.header.isNull("active_path_kind")) {
-            NetworkPathKind.fromWireName(frame.header.optString("active_path_kind"))
-        } else {
-            null
-        }
-        return NetReadyResponse(
-            streamId = streamId,
-            boundPort = boundPort,
-            cipherSuite = cipher,
-            activePathKind = path,
-        )
+        return NetReadyResponse(routeId = routeId)
     }
 
-    fun buildNetError(streamId: Long, code: String, message: String): Frame {
-        require(streamId in 0L..MuxFrame.MAX_UINT32) { "Invalid stream_id: $streamId." }
+    fun buildNetError(code: String, message: String): Frame {
         require(code.isNotBlank()) { "Error code must not be blank." }
         val hdr = JSONObject()
             .put("op", OP_NET_ERROR)
-            .put("ok", false)
-            .put("stream_id", streamId)
             .put("code", code.trim())
             .put("error", PrivacySanitizer.sanitizeString(message))
         return Frame(hdr)
@@ -155,12 +122,33 @@ object NetControlCodec {
         require(frame.header.optString("op") == OP_NET_ERROR) {
             "Expected $OP_NET_ERROR frame, got '${frame.header.optString("op")}'."
         }
-        val streamId = frame.header.optLong("stream_id", -1L)
-        require(streamId in 0L..MuxFrame.MAX_UINT32) { "Invalid stream_id in net.error." }
         val code = frame.header.optString("code", "net_error").ifBlank { "net_error" }
         val err = PrivacySanitizer.sanitizeString(frame.header.optString("error", ""))
-        return NetErrorResponse(streamId = streamId, code = code, error = err)
+        return NetErrorResponse(code = code, error = err)
     }
+
+    fun buildKeepalive(seq: Long): Frame {
+        require(seq >= 0L) { "Keepalive sequence must be non-negative." }
+        return Frame(JSONObject().put("op", OP_NET_KEEPALIVE).put("seq", seq))
+    }
+
+    fun buildKeepaliveAck(seq: Long): Frame {
+        require(seq >= 0L) { "Keepalive sequence must be non-negative." }
+        return Frame(JSONObject().put("op", OP_NET_KEEPALIVE_ACK).put("seq", seq))
+    }
+
+    fun buildRekey(epoch: Int): Frame {
+        require(epoch >= 1) { "Rekey epoch must be >= 1." }
+        return Frame(JSONObject().put("op", OP_NET_REKEY).put("epoch", epoch))
+    }
+
+    fun buildRekeyAck(epoch: Int): Frame {
+        require(epoch >= 1) { "Rekey epoch must be >= 1." }
+        return Frame(JSONObject().put("op", OP_NET_REKEY_ACK).put("epoch", epoch))
+    }
+
+    fun buildMuxData(muxBytes: ByteArray): Frame =
+        Frame(JSONObject().put("op", OP_NET_MUX), muxBytes)
 }
 
 /**

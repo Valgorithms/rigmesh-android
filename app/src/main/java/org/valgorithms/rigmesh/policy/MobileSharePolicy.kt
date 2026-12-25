@@ -131,13 +131,15 @@ data class MobileSharePolicy(
         if (context.lanTargetMatched == false) {
             return PolicyVerdict(false, "Requested LAN target is not allowlisted.")
         }
-        if (context.lanTargetMatched == null && context.targetHostOrIp != null) {
+        if (context.lanTargetMatched == null) {
+            val hostOrIp = context.targetHostOrIp
+                ?: return PolicyVerdict(false, "LAN target host/IP or match result is required.")
             val port = context.targetPort
                 ?: return PolicyVerdict(false, "LAN target port is required for allowlist matching.")
-            if (!IpRangeMatcher.isIpLiteral(context.targetHostOrIp)) {
+            if (!IpRangeMatcher.isIpLiteral(hostOrIp)) {
                 return PolicyVerdict(false, "LAN target IP must be resolved and validated before policy evaluation.")
             }
-            if (IpRangeMatcher.isLoopbackOrUnspecified(context.targetHostOrIp)) {
+            if (IpRangeMatcher.isLoopbackOrUnspecified(hostOrIp)) {
                 return PolicyVerdict(false, "Loopback or unspecified addresses are blocked on LAN forwarding.")
             }
             val parsedRules = try {
@@ -145,7 +147,7 @@ data class MobileSharePolicy(
             } catch (_: IllegalArgumentException) {
                 return PolicyVerdict(false, "Invalid LAN target allowlist configuration.")
             }
-            if (parsedRules.none { it.matches(context.targetHostOrIp, port) }) {
+            if (parsedRules.none { it.matches(hostOrIp, port) }) {
                 return PolicyVerdict(false, "Requested LAN target is not allowlisted.")
             }
         }

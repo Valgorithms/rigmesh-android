@@ -349,10 +349,11 @@ class NetworkSupportTest {
         assertFalse(pool.isCircuitOpen(primary.peerId, primary.pathKind, nowMs = 2_000L))
 
         // Second consecutive failure opens circuit and immediately fails over to backup (not battery/metered exit)
-        val failedOver = pool.recordFailure(primary.peerId, primary.pathKind, "timeout", nowMs = 2_500L)
+        val failedOver = pool.recordFailure(primary.peerId, primary.pathKind, "timeout 192.168.1.99", nowMs = 2_500L)
         assertEquals(backup.key, failedOver?.key)
         assertTrue(pool.isCircuitOpen(primary.peerId, primary.pathKind, nowMs = 10_000L))
         assertEquals(1, pool.failoverCount())
+        assertTrue(pool.history().none { it.reason.contains("192.168.1.99") })
 
         // Before circuit cooldown expires (32_500L), primary remains skipped
         assertEquals(backup.key, pool.selectActive(nowMs = 20_000L)?.key)
@@ -362,7 +363,7 @@ class NetworkSupportTest {
         pool.recordSuccess(primary.peerId, primary.pathKind, rttMs = 8.0, nowMs = 35_000L)
         assertEquals(primary.key, pool.selectActive(nowMs = 35_500L)?.key)
         assertEquals(2, pool.failoverCount())
-        assertTrue(pool.history().any { it.reason == "circuit_open:timeout" })
+        assertTrue(pool.history().any { it.reason.startsWith("circuit_open:timeout") })
         assertTrue(pool.history().any { it.reason == "preferred_candidate_recovery" })
 
         // TrafficProfileConfig defaults and NetworkConditionDetector adaptation
@@ -404,6 +405,14 @@ class NetworkSupportTest {
         assertEquals(1_200, cellCfg.maxChunkBytes)
         assertEquals(45, cellCfg.keepaliveSeconds)
         assertFalse(cellCfg.requireOuterTls)
+
+        // UDP-blocked cellular hotspot must escalate to StrictFirewall (outer TLS) rather than CellularMetered
+        val blockedCellCfg = NetworkConditionDetector.resolveConfig(
+            TrafficProfile.Auto,
+            ObservedNetworkConditions(isCellular = true, isMetered = true, udpBlocked = true),
+        )
+        assertEquals(TrafficProfile.StrictFirewall, blockedCellCfg.profile)
+        assertTrue(blockedCellCfg.requireOuterTls)
     }
 
     @Test
@@ -488,6 +497,8 @@ class NetworkSupportTest {
         assertFalse(openProxy.evaluateNetworkShare(NetworkShareContext(NetworkRouteKind.Loopback, targetPort = 22)).allowed)
         assertTrue(openProxy.evaluateNetworkShare(NetworkShareContext(NetworkRouteKind.LanForward, targetPort = 9100, targetHostOrIp = "192.168.1.50")).allowed)
         assertFalse(openProxy.evaluateNetworkShare(NetworkShareContext(NetworkRouteKind.LanForward, targetPort = 9100, targetHostOrIp = "10.0.0.5")).allowed)
+        // Missing both targetHostOrIp and lanTargetMatched must fail closed on LAN forwarding
+        assertFalse(openProxy.evaluateNetworkShare(NetworkShareContext(NetworkRouteKind.LanForward)).allowed)
     }
 
     @Test
@@ -519,28 +530,50 @@ class NetworkSupportTest {
         assertEquals(32_768L, decoded[2].lengthOrWindow)
         assertTrue(decoded[3].hasFlag(MuxFrame.FLAG_FIN))
 
-        // RM01 net.open / net.ready / net.error round-trip + privacy redaction
+        // RM01 net.open / net.ready / net.error / keepalive / rekey / mux round-trip matching PHP NetControlFrame
         val codec = FrameCodec()
         val openFrame = NetControlCodec.buildNetOpen(
-            NetOpenRequest(streamId = 3L, routeKind = NetworkRouteKind.InternetProxy, targetHost = "example.com", targetPort = 443)
+            NetOpenRequest(routeKind = NetworkRouteKind.InternetProxy, host = "example.com", port = 443)
         )
+        assertEquals("internet_proxy", openFrame.header.getString("kind"))
+        assertEquals("example.com", openFrame.header.getString("host"))
+        assertEquals(443, openFrame.header.getInt("port"))
         val parsedOpen = NetControlCodec.parseNetOpen(codec.decodeSingle(codec.encode(openFrame)))
-        assertEquals(3L, parsedOpen.streamId)
         assertEquals(NetworkRouteKind.InternetProxy, parsedOpen.routeKind)
-        assertEquals("example.com", parsedOpen.targetHost)
-        assertEquals(443, parsedOpen.targetPort)
+        assertEquals("example.com", parsedOpen.host)
+        assertEquals(443, parsedOpen.port)
 
-        val readyFrame = NetControlCodec.buildNetReady(
-            NetReadyResponse(streamId = 3L, boundPort = 1080, cipherSuite = CipherSuite.Aes256Gcm, activePathKind = NetworkPathKind.TlsTcp)
+        // Named route_id open allows port=0 and empty host (resolved on peer)
+        val routeOpen = NetControlCodec.buildNetOpen(
+            NetOpenRequest(routeKind = NetworkRouteKind.LanForward, routeId = "printer-mock")
         )
-        val parsedReady = NetControlCodec.parseNetReady(codec.decodeSingle(codec.encode(readyFrame)))
-        assertEquals(CipherSuite.Aes256Gcm, parsedReady.cipherSuite)
-        assertEquals(NetworkPathKind.TlsTcp, parsedReady.activePathKind)
+        val parsedRouteOpen = NetControlCodec.parseNetOpen(codec.decodeSingle(codec.encode(routeOpen)))
+        assertEquals("printer-mock", parsedRouteOpen.routeId)
+        assertEquals(0, parsedRouteOpen.port)
 
-        val errFrame = NetControlCodec.buildNetError(3L, "ssrf_blocked", "Blocked 192.168.1.99")
+        val readyFrame = NetControlCodec.buildNetReady(NetReadyResponse(routeId = "printer-mock"))
+        val parsedReady = NetControlCodec.parseNetReady(codec.decodeSingle(codec.encode(readyFrame)))
+        assertEquals("printer-mock", parsedReady.routeId)
+
+        val errFrame = NetControlCodec.buildNetError("ssrf_blocked", "Blocked 192.168.1.99")
         val parsedErr = NetControlCodec.parseNetError(codec.decodeSingle(codec.encode(errFrame)))
         assertEquals("ssrf_blocked", parsedErr.code)
         assertFalse(parsedErr.error.contains("192.168.1.99"))
+
+        // Session maintenance frames match PHP NetControlFrame op names
+        val kaFrame = codec.decodeSingle(codec.encode(NetControlCodec.buildKeepalive(42L)))
+        assertEquals("net.keepalive", kaFrame.header.getString("op"))
+        assertEquals(42L, kaFrame.header.getLong("seq"))
+        val kaAck = codec.decodeSingle(codec.encode(NetControlCodec.buildKeepaliveAck(42L)))
+        assertEquals("net.keepalive_ack", kaAck.header.getString("op"))
+        val rkFrame = codec.decodeSingle(codec.encode(NetControlCodec.buildRekey(2)))
+        assertEquals("net.rekey", rkFrame.header.getString("op"))
+        assertEquals(2, rkFrame.header.getInt("epoch"))
+        val rkAck = codec.decodeSingle(codec.encode(NetControlCodec.buildRekeyAck(2)))
+        assertEquals("net.rekey_ack", rkAck.header.getString("op"))
+        val muxWrap = codec.decodeSingle(codec.encode(NetControlCodec.buildMuxData(dataFrame.encode())))
+        assertEquals("net.mux", muxWrap.header.getString("op"))
+        assertEquals(dataFrame, MuxFrame.decodeSingle(muxWrap.payload))
 
         // Loopback-only guard
         LoopbackBindGuard.requireLoopbackBindHost("127.0.0.1")

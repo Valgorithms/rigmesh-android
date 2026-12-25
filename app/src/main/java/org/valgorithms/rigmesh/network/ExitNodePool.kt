@@ -1,5 +1,7 @@
 package org.valgorithms.rigmesh.network
 
+import org.valgorithms.rigmesh.protocol.PrivacySanitizer
+
 /**
  * Candidate path to a Rigmesh peer or exit node.
  */
@@ -282,7 +284,7 @@ class ExitNodePool(
         if (events.size >= maxHistory) {
             events.removeFirst()
         }
-        events.addLast(FailoverEvent(fromKey, toKey, reason, nowMs))
+        events.addLast(FailoverEvent(fromKey, toKey, PrivacySanitizer.sanitizeString(reason), nowMs))
     }
 
     companion object {

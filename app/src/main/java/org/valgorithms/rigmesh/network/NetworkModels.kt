@@ -190,14 +190,11 @@ data class ObservedNetworkConditions(
  */
 object NetworkConditionDetector {
     fun detectProfile(conditions: ObservedNetworkConditions): TrafficProfile {
-        if (conditions.udpBlocked && conditions.directTcpBlocked) {
+        if (conditions.udpBlocked || conditions.directTcpBlocked) {
             return TrafficProfile.StrictFirewall
         }
         if (conditions.isCellular || (conditions.isMetered && !conditions.isLanReachable)) {
             return TrafficProfile.CellularMetered
-        }
-        if (conditions.udpBlocked || conditions.directTcpBlocked) {
-            return TrafficProfile.StrictFirewall
         }
         if (conditions.isPublicOrCaptiveWifi) {
             return TrafficProfile.PublicWifi
