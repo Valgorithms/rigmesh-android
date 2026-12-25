@@ -244,6 +244,10 @@ class NetworkSupportTest {
             "::ffff:10.0.0.5",
             "::ffff:169.254.169.254",
             "::ffff:100.64.0.1",
+            "2001::1",
+            "2002:7f00:0001::1",
+            "2002:a9fe:a9fe::1",
+            "3fff::1",
             "0177.0.0.1", // octal obfuscation rejected (fail-closed)
             "not-an-ip",
         )
@@ -413,6 +417,15 @@ class NetworkSupportTest {
         )
         assertEquals(TrafficProfile.StrictFirewall, blockedCellCfg.profile)
         assertTrue(blockedCellCfg.requireOuterTls)
+
+        // Metered public/captive Wi-Fi must still require outer TLS + padding (PublicWifi), not CellularMetered
+        val meteredPublicWifiCfg = NetworkConditionDetector.resolveConfig(
+            TrafficProfile.Auto,
+            ObservedNetworkConditions(isWifi = true, isPublicOrCaptiveWifi = true, isMetered = true),
+        )
+        assertEquals(TrafficProfile.PublicWifi, meteredPublicWifiCfg.profile)
+        assertTrue(meteredPublicWifiCfg.requireOuterTls)
+        assertEquals(256, meteredPublicWifiCfg.paddingBucketBytes)
     }
 
     @Test

@@ -33,9 +33,12 @@ object IpRangeMatcher {
         "64:ff9b::/96",       // RFC 6052 NAT64 well-known prefix
         "64:ff9b:1::/48",     // RFC 8215 NAT64 local-use prefix
         "100::/64",           // RFC 6666 discard-only
+        "2001::/32",          // RFC 4380 Teredo tunneling
         "2001:db8::/32",      // RFC 3849 documentation
         "2001:10::/28",       // RFC 4843 ORCHID
         "2001:20::/28",       // RFC 7343 ORCHIDv2
+        "2002::/16",          // RFC 3056 / RFC 7526 6to4 (can embed private IPv4)
+        "3fff::/20",          // RFC 9637 documentation
         "fc00::/7",           // RFC 4193 unique local addresses (ULA)
         "fe80::/10",          // RFC 4291 link-local unicast
         "fec0::/10",          // Deprecated site-local
