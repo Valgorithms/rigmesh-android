@@ -110,13 +110,18 @@ class RigmeshVpnService : VpnService() {
                 var carry = ByteArray(0)
                 try {
                     while (running.get()) {
-                        val chunk = stream.read(1_000L) ?: continue
-                        val combined = carry + chunk
-                        val (packets, remaining) = VpnPacketCodec.drain(combined, config.mtu)
-                        carry = remaining
-                        for (pkt in packets) {
-                            tunOut.write(pkt)
-                            bytesRx.addAndGet(pkt.size.toLong())
+                        when (val result = stream.readOrEof(1_000L)) {
+                            is NetworkTunnelClient.StreamReadResult.Data -> {
+                                val combined = carry + result.bytes
+                                val (packets, remaining) = VpnPacketCodec.drain(combined, config.mtu)
+                                carry = remaining
+                                for (pkt in packets) {
+                                    tunOut.write(pkt)
+                                    bytesRx.addAndGet(pkt.size.toLong())
+                                }
+                            }
+                            NetworkTunnelClient.StreamReadResult.Timeout -> continue
+                            NetworkTunnelClient.StreamReadResult.Eof -> break
                         }
                     }
                 } catch (_: Exception) {

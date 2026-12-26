@@ -4,7 +4,10 @@ package org.valgorithms.rigmesh.stream
  * Bounded out-of-order MTU fragment reassembler with dropped-frame and IDR recovery signaling.
  * Port of PHP Valgorithms\Rigmesh\Stream\Packet\FrameReassembler.
  */
-class FrameReassembler(private val maxBufferedFrames: Int = 8) {
+class FrameReassembler(
+    private val maxBufferedFrames: Int = DEFAULT_MAX_BUFFERED_FRAMES,
+    private val evictionWindowFrames: Int = LAN_EVICTION_WINDOW_FRAMES,
+) {
     private class BufferEntry(
         val track: MediaTrack,
         val frameId: Long,
@@ -17,6 +20,7 @@ class FrameReassembler(private val maxBufferedFrames: Int = 8) {
     )
 
     private val buffers = LinkedHashMap<Long, BufferEntry>()
+    private var completedVideoFramesCount: Long = 0L
     private var droppedVideoFramesCount: Long = 0L
     private var lastCompletedVideoFrameId: Long = 0L
     private var idrRecoveryNeeded: Boolean = false
@@ -76,6 +80,7 @@ class FrameReassembler(private val maxBufferedFrames: Int = 8) {
         }
 
         if (entry.track == MediaTrack.VIDEO) {
+            completedVideoFramesCount++
             if (lastCompletedVideoFrameId > 0L && entry.frameId > lastCompletedVideoFrameId + 1L) {
                 evictOlderVideoBuffers(entry.frameId)
                 droppedVideoFramesCount += (entry.frameId - lastCompletedVideoFrameId - 1L)
@@ -99,6 +104,8 @@ class FrameReassembler(private val maxBufferedFrames: Int = 8) {
         )
     }
 
+    fun completedVideoFrames(): Long = completedVideoFramesCount
+
     fun droppedVideoFrames(): Long = droppedVideoFramesCount
 
     fun needsIdrRecovery(): Boolean = idrRecoveryNeeded
@@ -120,10 +127,11 @@ class FrameReassembler(private val maxBufferedFrames: Int = 8) {
             }
         }
         if (newTrack == MediaTrack.VIDEO) {
+            val window = evictionWindowFrames.coerceAtLeast(1).toLong()
             val iter = buffers.entries.iterator()
             while (iter.hasNext()) {
                 val entry = iter.next().value
-                if (entry.track == MediaTrack.VIDEO && entry.frameId + 2L <= newFrameId) {
+                if (entry.track == MediaTrack.VIDEO && entry.frameId + window <= newFrameId) {
                     iter.remove()
                     droppedVideoFramesCount++
                     idrRecoveryNeeded = true
@@ -139,6 +147,25 @@ class FrameReassembler(private val maxBufferedFrames: Int = 8) {
             if (entry.track == MediaTrack.VIDEO && entry.frameId < currentFrameId) {
                 iter.remove()
             }
+        }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_BUFFERED_FRAMES = 8
+        const val LAN_EVICTION_WINDOW_FRAMES = 2
+        const val WAN_MAX_BUFFERED_FRAMES = 12
+        const val WAN_EVICTION_WINDOW_FRAMES = 4
+
+        fun forNetworkMode(isLan: Boolean): FrameReassembler = if (isLan) {
+            FrameReassembler(
+                maxBufferedFrames = DEFAULT_MAX_BUFFERED_FRAMES,
+                evictionWindowFrames = LAN_EVICTION_WINDOW_FRAMES,
+            )
+        } else {
+            FrameReassembler(
+                maxBufferedFrames = WAN_MAX_BUFFERED_FRAMES,
+                evictionWindowFrames = WAN_EVICTION_WINDOW_FRAMES,
+            )
         }
     }
 }

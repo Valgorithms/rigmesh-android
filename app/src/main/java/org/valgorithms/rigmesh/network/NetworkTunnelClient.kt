@@ -390,6 +390,15 @@ class NetworkTunnelClient(
     }
 
     /**
+     * Explicit read outcome distinguishing remote EOF/close/reset from a temporary poll timeout.
+     */
+    sealed class StreamReadResult {
+        class Data(val bytes: ByteArray) : StreamReadResult()
+        object Timeout : StreamReadResult()
+        object Eof : StreamReadResult()
+    }
+
+    /**
      * Bidirectional RMX1 logical stream with credit-based flow control.
      */
     class LogicalStream internal constructor(
@@ -406,8 +415,18 @@ class NetworkTunnelClient(
         private val eofMarker = ByteArray(0)
         private val localClosed = AtomicBoolean(false)
         private val remoteClosed = AtomicBoolean(false)
+        private val eofReached = AtomicBoolean(false)
         private val pushbackLock = Any()
         private var pushback: ByteArray = ByteArray(0)
+
+        val isEof: Boolean
+            get() = eofReached.get()
+
+        val isRemoteClosed: Boolean
+            get() = remoteClosed.get()
+
+        val isClosed: Boolean
+            get() = localClosed.get() || eofReached.get()
 
         fun write(data: ByteArray) {
             var offset = 0
@@ -429,17 +448,34 @@ class NetworkTunnelClient(
             }
         }
 
-        fun read(timeoutMs: Long = 5_000L): ByteArray? {
+        fun read(timeoutMs: Long = 5_000L): ByteArray? = when (val res = readOrEof(timeoutMs)) {
+            is StreamReadResult.Data -> res.bytes
+            StreamReadResult.Timeout, StreamReadResult.Eof -> null
+        }
+
+        fun readOrEof(timeoutMs: Long = 5_000L): StreamReadResult {
             synchronized(pushbackLock) {
                 if (pushback.isNotEmpty()) {
                     val out = pushback
                     pushback = ByteArray(0)
-                    return out
+                    return StreamReadResult.Data(out)
                 }
             }
-            val item = inbox.poll(timeoutMs, TimeUnit.MILLISECONDS) ?: return null
+            if (eofReached.get() || localClosed.get()) {
+                return StreamReadResult.Eof
+            }
+            val item = inbox.poll(timeoutMs, TimeUnit.MILLISECONDS)
+            if (item == null) {
+                return if (eofReached.get() || localClosed.get() || (remoteClosed.get() && inbox.isEmpty())) {
+                    eofReached.set(remoteClosed.get())
+                    StreamReadResult.Eof
+                } else {
+                    StreamReadResult.Timeout
+                }
+            }
             if (item === eofMarker) {
-                return null
+                eofReached.set(true)
+                return StreamReadResult.Eof
             }
             val consumed = recvConsumedSinceUpdate.addAndGet(item.size.toLong())
             if (consumed >= windowUpdateThreshold && !remoteClosed.get() && !localClosed.get()) {
@@ -451,7 +487,7 @@ class NetworkTunnelClient(
                     }
                 }
             }
-            return item
+            return StreamReadResult.Data(item)
         }
 
         internal fun pushBack(bytes: ByteArray) {
@@ -487,6 +523,7 @@ class NetworkTunnelClient(
         internal fun markReset() {
             localClosed.set(true)
             remoteClosed.set(true)
+            eofReached.set(true)
             inbox.offer(eofMarker)
             synchronized(windowMonitor) { windowMonitor.notifyAll() }
             client.removeStream(streamId)

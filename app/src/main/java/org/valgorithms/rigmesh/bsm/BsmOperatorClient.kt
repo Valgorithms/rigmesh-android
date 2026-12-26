@@ -6,6 +6,8 @@ import org.valgorithms.rigmesh.protocol.Frame
 import org.valgorithms.rigmesh.protocol.PrivacySanitizer
 import org.valgorithms.rigmesh.vgpu.AndroidPoolClient
 import org.valgorithms.rigmesh.wan.AndroidUdpTransportClient
+import java.security.SecureRandom
+import kotlin.math.roundToLong
 
 enum class BsmAction(val wireValue: String) {
     START("start"),
@@ -197,11 +199,33 @@ class BsmOperatorClient(
         regionId: String,
         action: BsmAction,
         peerId: String? = null,
+        confirmed: Boolean = false,
+        receiptId: String? = null,
     ): BsmActionResult {
         val validRegionId = validateRegionId(regionId)
         val header = JSONObject()
             .put("region_id", validRegionId)
             .put("action", action.wireValue)
+        if (action == BsmAction.STOP || action == BsmAction.RESTART) {
+            require(confirmed) {
+                "BSM action '${action.wireValue}' requires confirmed = true."
+            }
+            val effectiveReceiptId = if (receiptId == null) {
+                generateReceiptId(action.wireValue)
+            } else {
+                validateReceiptId(receiptId)
+            }
+            header.put("confirmed", true)
+            header.put("receipt_id", effectiveReceiptId)
+        } else if (confirmed) {
+            val effectiveReceiptId = if (receiptId == null) {
+                generateReceiptId(action.wireValue)
+            } else {
+                validateReceiptId(receiptId)
+            }
+            header.put("confirmed", true)
+            header.put("receipt_id", effectiveReceiptId)
+        }
         putOptionalPeerId(header, peerId)
         val clean = sendAndSanitize(OP_PANEL_ACTION, header)
         val ok = clean.optBoolean("ok", !clean.has("error"))
@@ -212,6 +236,7 @@ class BsmOperatorClient(
             ?: if (ok) "${action.wireValue} requested for $validRegionId" else "Action rejected"
         val message = sanitizeFieldString(clean, "message", fallbackMessage)
         val replyRegion = sanitizeOptionalText(clean, "region_id")
+            ?.let { normalizeRegionId(it) }
             ?.takeIf { isValidRegionId(it) }
             ?: validRegionId
         val replyAction = sanitizeOptionalText(clean, "action") ?: action.wireValue
@@ -227,8 +252,29 @@ class BsmOperatorClient(
         )
     }
 
-    fun estop(): BsmActionResult {
-        val clean = sendAndSanitize(OP_ESTOP)
+    fun estop(
+        confirmed: Boolean = false,
+        receiptId: String? = null,
+        reason: String? = null,
+    ): BsmActionResult {
+        require(confirmed) {
+            "bsm.estop requires confirmed = true."
+        }
+        val effectiveReceiptId = if (receiptId == null) {
+            generateReceiptId("estop")
+        } else {
+            validateReceiptId(receiptId)
+        }
+        val header = JSONObject()
+            .put("confirmed", true)
+            .put("receipt_id", effectiveReceiptId)
+        if (reason != null) {
+            val trimmedReason = sanitizeText(reason.trim()).take(MAX_ESTOP_REASON_CHARS)
+            if (trimmedReason.isNotEmpty()) {
+                header.put("reason", trimmedReason)
+            }
+        }
+        val clean = sendAndSanitize(OP_ESTOP, header)
         val ok = clean.optBoolean("ok", !clean.has("error"))
         val error = sanitizeOptionalText(clean, "error")
         val provenance = normalizeProvenance(clean.opt("provenance"))
@@ -264,7 +310,7 @@ class BsmOperatorClient(
                 !item.isNull("id") -> item.optString("id", "")
                 else -> ""
             }.trim()
-            if (!isValidRegionId(rawId)) continue
+            if (!isReadableRegionId(rawId)) continue
             val displayName = when {
                 !item.isNull("display_name") -> sanitizeFieldString(item, "display_name", rawId)
                 !item.isNull("name") -> sanitizeFieldString(item, "name", rawId)
@@ -273,6 +319,7 @@ class BsmOperatorClient(
             val state = when {
                 !item.isNull("state") -> sanitizeFieldString(item, "state", "unknown")
                 !item.isNull("status") -> sanitizeFieldString(item, "status", "unknown")
+                !item.isNull("run") -> sanitizeFieldString(item, "run", "unknown")
                 else -> "unknown"
             }
             val players = optNullableNonNegativeInt(item, "players")
@@ -333,13 +380,17 @@ class BsmOperatorClient(
         const val OP_PANEL_ACTION = "bsm.panel.action"
         const val OP_ESTOP = "bsm.estop"
 
-        private val REGION_ID_REGEX = Regex("^[A-Za-z0-9._-]{1,64}$")
+        private val SUBMIT_REGION_ID_REGEX = Regex("^[a-z0-9][a-z0-9_-]{0,31}$")
+        private val READ_REGION_ID_REGEX = Regex("^[A-Za-z0-9._-]{1,64}$")
+        private val RECEIPT_ID_REGEX = Regex("^[A-Za-z0-9._-]{8,64}$")
         private val PEER_ID_REGEX = Regex("^[A-Za-z0-9._:-]{1,128}$")
         private val ALLOWED_PROVENANCE = setOf("measured", "simulated", "untested", "wsl2")
         private val SENSITIVE_PATH_KEYS = listOf("path", "_dir", "directory", "cwd", "logfile", "log_file")
         private val SECRET_KV_REGEX = Regex("(?i)\\b(bearer\\s+[A-Za-z0-9._~+/=-]+|(?:token|secret|password|passwd|api_?key)\\s*[:=]\\s*[^\\s,;\"']+)")
         private val WIN_ABS_PATH_REGEX = Regex("(?i)\\b[A-Z]:[\\\\/][^\\s\"']*")
         private val POSIX_ABS_PATH_REGEX = Regex("(?<![A-Za-z0-9:/])/(?:etc|var|opt|root|tmp|home|Users|mnt|data|storage|srv|usr|proc|sys)(?:/[^\\s\"']*)?")
+        private const val MAX_ESTOP_REASON_CHARS = 200
+        private val receiptRng = SecureRandom()
 
         fun fromUdp(udpClient: AndroidUdpTransportClient): BsmOperatorClient =
             BsmOperatorClient { frame ->
@@ -360,14 +411,39 @@ class BsmOperatorClient(
                 tcpClient.request(host, port, op, extra, frame.payload, timeoutMs)
             }
 
+        fun normalizeRegionId(regionId: String): String = regionId.trim().lowercase()
+
+        fun isReadableRegionId(regionId: String): Boolean =
+            READ_REGION_ID_REGEX.matches(regionId) && !regionId.contains("..")
+
         fun isValidRegionId(regionId: String): Boolean =
-            REGION_ID_REGEX.matches(regionId) && !regionId.contains("..")
+            SUBMIT_REGION_ID_REGEX.matches(normalizeRegionId(regionId))
 
         fun validateRegionId(regionId: String): String {
-            require(isValidRegionId(regionId)) {
-                "Invalid region_id: must match ^[A-Za-z0-9._-]{1,64}$ without path traversal."
+            val normalized = normalizeRegionId(regionId)
+            require(SUBMIT_REGION_ID_REGEX.matches(normalized)) {
+                "Invalid region_id: must match ^[a-z0-9][a-z0-9_-]{0,31}$."
             }
-            return regionId
+            return normalized
+        }
+
+        fun isValidReceiptId(receiptId: String): Boolean =
+            RECEIPT_ID_REGEX.matches(receiptId)
+
+        fun validateReceiptId(receiptId: String): String {
+            val trimmed = receiptId.trim()
+            require(RECEIPT_ID_REGEX.matches(trimmed)) {
+                "Invalid receipt_id: must match ^[A-Za-z0-9._-]{8,64}$."
+            }
+            return trimmed
+        }
+
+        fun generateReceiptId(prefix: String = "rcpt"): String {
+            val safePrefix = prefix.lowercase().replace(Regex("[^a-z0-9_-]"), "").take(16).ifEmpty { "rcpt" }
+            val bytes = ByteArray(8)
+            receiptRng.nextBytes(bytes)
+            val hex = bytes.joinToString("") { "%02x".format(it) }
+            return "$safePrefix-$hex"
         }
 
         fun normalizeProvenance(raw: Any?): String {
@@ -453,8 +529,16 @@ class BsmOperatorClient(
                 is Int -> raw.toLong()
                 is Short -> raw.toLong()
                 is Byte -> raw.toLong()
-                is Double -> if (raw.isFinite() && raw % 1.0 == 0.0 && raw >= 0.0 && raw <= Long.MAX_VALUE.toDouble()) raw.toLong() else return null
-                is String -> raw.trim().toLongOrNull() ?: return null
+                is Double -> if (raw.isFinite() && raw >= 0.0 && raw <= Long.MAX_VALUE.toDouble()) raw.roundToLong() else return null
+                is Float -> if (raw.isFinite() && raw >= 0f && raw <= Long.MAX_VALUE.toFloat()) raw.toDouble().roundToLong() else return null
+                is String -> {
+                    val trimmed = raw.trim()
+                    trimmed.toLongOrNull()
+                        ?: trimmed.toDoubleOrNull()
+                            ?.takeIf { it.isFinite() && it >= 0.0 && it <= Long.MAX_VALUE.toDouble() }
+                            ?.roundToLong()
+                        ?: return null
+                }
                 else -> return null
             }
             return if (parsed >= 0L) parsed else null

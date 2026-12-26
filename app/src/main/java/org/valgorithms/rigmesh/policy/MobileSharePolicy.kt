@@ -47,6 +47,8 @@ data class MobileSharePolicy(
     /**
      * Evaluate whether sharing local Android hardware with the rigmesh pool is safe right now.
      * thermalStatus maps to Android PowerManager.THERMAL_STATUS_* (0=NONE, 1=LIGHT, 2=MODERATE, 3+=SEVERE+).
+     * Policy proactively pauses at [THERMAL_STATUS_MODERATE] (2) when [pauseOnThermalModerate] is true,
+     * and always pauses at [THERMAL_STATUS_SEVERE] (3) to match AndroidTelemetryProvider throttling.
      */
     fun evaluateSharing(
         batteryPercent: Int,
@@ -61,10 +63,12 @@ data class MobileSharePolicy(
             return PolicyVerdict(false, "Worker sharing is turned off by default.")
         }
         if (wifiOnly && !onWifi) {
-            return PolicyVerdict(false, "Paused: waiting for Wi-Fi connection (mobile data blocked).")
+            return PolicyVerdict(false, "Paused: waiting for unmetered Wi-Fi connection (mobile/metered data blocked).")
         }
-        if (pauseOnThermalModerate && thermalStatus >= THERMAL_STATUS_MODERATE) {
-            return PolicyVerdict(false, "Paused: device temperature is moderate/high ($thermalStatus).")
+        val thermalLimit = if (pauseOnThermalModerate) THERMAL_STATUS_MODERATE else THERMAL_STATUS_SEVERE
+        if (thermalStatus >= thermalLimit) {
+            val label = if (thermalStatus >= THERMAL_STATUS_SEVERE) "severe/critical" else "moderate/high"
+            return PolicyVerdict(false, "Paused: device temperature is $label ($thermalStatus).")
         }
         if (!isCharging && !allowOnBattery) {
             return PolicyVerdict(false, "Paused: device is on battery power (plug in charger or allow battery sharing).")
@@ -74,6 +78,18 @@ data class MobileSharePolicy(
         }
         return PolicyVerdict(true, "Eligible to share hardware with paired rigmesh pool.")
     }
+
+    fun evaluateSharing(
+        batteryPercent: Int,
+        isCharging: Boolean,
+        thermalStatus: Int,
+        wifiProvider: NetworkWifiProvider,
+    ): PolicyVerdict = evaluateSharing(
+        batteryPercent = batteryPercent,
+        isCharging = isCharging,
+        thermalStatus = thermalStatus,
+        onWifi = wifiProvider.isOnUnmeteredWifi(),
+    )
 
     /**
      * Evaluate whether a network-sharing operation (loopback tunnel, LAN forward, internet proxy,
@@ -86,8 +102,10 @@ data class MobileSharePolicy(
         if (!listenerEnabled) {
             return PolicyVerdict(false, "Network sharing listener is disabled by default.")
         }
-        if (pauseOnThermalModerate && context.thermalStatus >= THERMAL_STATUS_MODERATE) {
-            return PolicyVerdict(false, "Paused: device temperature is moderate/high (${context.thermalStatus}).")
+        val thermalLimit = if (pauseOnThermalModerate) THERMAL_STATUS_MODERATE else THERMAL_STATUS_SEVERE
+        if (context.thermalStatus >= thermalLimit) {
+            val label = if (context.thermalStatus >= THERMAL_STATUS_SEVERE) "severe/critical" else "moderate/high"
+            return PolicyVerdict(false, "Paused: device temperature is $label (${context.thermalStatus}).")
         }
         if (maxConcurrentNetStreams > 0 && context.activeNetStreams >= maxConcurrentNetStreams) {
             return PolicyVerdict(false, "Active network stream cap reached ($maxConcurrentNetStreams).")
@@ -215,6 +233,10 @@ data class MobileSharePolicy(
 
     companion object {
         const val THERMAL_STATUS_MODERATE = 2
+        const val THERMAL_STATUS_SEVERE = 3
+
+        fun isUnmeteredWifiState(hasWifiTransport: Boolean, isNotMetered: Boolean): Boolean =
+            hasWifiTransport && isNotMetered
 
         fun requiredScopeForRoute(kind: NetworkRouteKind): String = when (kind) {
             NetworkRouteKind.Loopback -> "net_tunnel_loopback"
@@ -223,4 +245,11 @@ data class MobileSharePolicy(
             NetworkRouteKind.VpnExit -> "net_vpn_exit"
         }
     }
+}
+
+/**
+ * Injectable check returning true only when the active network uses unmetered Wi-Fi.
+ */
+fun interface NetworkWifiProvider {
+    fun isOnUnmeteredWifi(): Boolean
 }

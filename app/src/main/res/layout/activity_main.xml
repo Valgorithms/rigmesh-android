@@ -277,6 +277,28 @@
                             android:text="Video idle — tap Connect Stream &amp; Input"
                             android:textColor="#FFFFFF"
                             android:textSize="12sp" />
+
+                        <Button
+                            android:id="@+id/btnResetZoom"
+                            style="?attr/materialButtonOutlinedStyle"
+                            android:layout_width="wrap_content"
+                            android:layout_height="32dp"
+                            android:layout_gravity="top|end"
+                            android:layout_margin="6dp"
+                            android:backgroundTint="#800F172A"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:minWidth="0dp"
+                            android:minHeight="0dp"
+                            android:paddingStart="10dp"
+                            android:paddingTop="2dp"
+                            android:paddingEnd="10dp"
+                            android:paddingBottom="2dp"
+                            android:text="1x"
+                            android:textColor="#FFFFFF"
+                            android:textSize="11sp"
+                            android:visibility="gone"
+                            app:strokeColor="#66FFFFFF" />
                     </FrameLayout>
                 </FrameLayout>
 
