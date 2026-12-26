@@ -723,4 +723,126 @@ class WanReliabilityAbrZoomPolicyTest {
             assertEquals(199L, r.droppedVideoFrames()) // 2..200 exact
         }
     }
+
+    @Test
+    fun frameReassemblerAcceptsVideoFrameIdZeroAndHandlesEviction() {
+        fun videoFrags(frameId: Long, size: Int, isKeyframe: Boolean = frameId == 0L): List<ByteArray> =
+            MediaPacketCodec.fragment(
+                EncodedMediaFrame(
+                    MediaTrack.VIDEO,
+                    frameId,
+                    frameId * 33_333L,
+                    isKeyframe,
+                    "h264",
+                    ByteArray(size) { ((frameId + it) and 0xFFL).toByte() },
+                ),
+                1152,
+            )
+
+        // 1. Single-fragment video frameId = 0L is accepted and reassembled cleanly
+        run {
+            val r = FrameReassembler.forNetworkMode(isLan = true)
+            val payload = ByteArray(100) { it.toByte() }
+            val frags = MediaPacketCodec.fragment(
+                EncodedMediaFrame(MediaTrack.VIDEO, 0L, 0L, true, "h264", payload),
+                1152,
+            )
+            assertEquals(1, frags.size)
+            val assembled = r.ingest(frags[0])
+            assertTrue(assembled != null)
+            assertEquals(0L, assembled!!.frameId)
+            assertTrue(payload.contentEquals(assembled.payload))
+            assertEquals(1L, r.completedVideoFrames())
+            assertEquals(0L, r.droppedVideoFrames())
+        }
+
+        // 2. Multi-fragment video frameId = 0L is accepted and reassembled cleanly
+        run {
+            val r = FrameReassembler.forNetworkMode(isLan = false)
+            val payload = ByteArray(2500) { (it * 3).toByte() }
+            val frags = MediaPacketCodec.fragment(
+                EncodedMediaFrame(MediaTrack.VIDEO, 0L, 0L, true, "h264", payload),
+                1152,
+            )
+            assertEquals(3, frags.size)
+            assertEquals(null, r.ingest(frags[0]))
+            assertEquals(null, r.ingest(frags[2]))
+            val assembled = r.ingest(frags[1])
+            assertTrue(assembled != null)
+            assertEquals(0L, assembled!!.frameId)
+            assertTrue(payload.contentEquals(assembled.payload))
+            assertEquals(1L, r.completedVideoFrames())
+            assertEquals(0L, r.droppedVideoFrames())
+        }
+
+        // 3. Sequence 0L -> 1L -> 2L produces 0 drops
+        run {
+            val r = FrameReassembler.forNetworkMode(isLan = true)
+            assertTrue(r.ingest(videoFrags(0L, 100)[0]) != null)
+            assertTrue(r.ingest(videoFrags(1L, 100)[0]) != null)
+            assertTrue(r.ingest(videoFrags(2L, 100)[0]) != null)
+            assertEquals(3L, r.completedVideoFrames())
+            assertEquals(0L, r.droppedVideoFrames())
+        }
+
+        // 4. Sequence 0L -> 2L produces 1 drop
+        run {
+            val r = FrameReassembler.forNetworkMode(isLan = false)
+            assertTrue(r.ingest(videoFrags(0L, 100)[0]) != null)
+            assertTrue(r.ingest(videoFrags(2L, 100)[0]) != null)
+            assertEquals(2L, r.completedVideoFrames())
+            assertEquals(1L, r.droppedVideoFrames())
+            assertTrue(r.needsIdrRecovery())
+        }
+
+        // 5. Evicted incomplete frameId = 0L rejects late fragments and counts drop once
+        run {
+            val r = FrameReassembler.forNetworkMode(isLan = true)
+            val f0 = videoFrags(0L, 2500)
+            val f2 = videoFrags(2L, 1800)
+            assertEquals(null, r.ingest(f0[0]))
+            assertEquals(null, r.ingest(f2[0])) // LAN window=2 evicts frame 0
+            assertEquals(1L, r.droppedVideoFrames())
+            // Late fragments for evicted frame 0 must be rejected without double-counting
+            assertEquals(null, r.ingest(f0[0]))
+            assertEquals(null, r.ingest(f0[1]))
+            assertEquals(null, r.ingest(f0[2]))
+            assertEquals(1L, r.droppedVideoFrames())
+            // Completing frame 2 prunes frame 0 and continues rejecting late fragments of 0L
+            assertTrue(r.ingest(f2[1]) != null)
+            assertEquals(1L, r.completedVideoFrames())
+            assertEquals(1L, r.droppedVideoFrames())
+            assertEquals(null, r.ingest(f0[1]))
+            assertEquals(1L, r.droppedVideoFrames())
+        }
+
+        // 6. Contiguous eviction starting at frameId = 0L stays bounded and rejects late frame 0
+        run {
+            val r = FrameReassembler.forNetworkMode(isLan = true)
+            for (fid in 0L..100L) {
+                assertEquals(null, r.ingest(videoFrags(fid, 1800)[0]))
+            }
+            assertEquals(0, r.trackedEvictionCount())
+            assertEquals(99L, r.droppedVideoFrames()) // 0..98 evicted (99, 100 still buffered)
+            assertEquals(null, r.ingest(videoFrags(0L, 1800)[1]))
+            assertEquals(99L, r.droppedVideoFrames())
+            assertTrue(r.ingest(videoFrags(101L, 100)[0]) != null)
+            assertEquals(100L, r.droppedVideoFrames()) // 0..99 evicted (100 still buffered, no prior completed frame)
+        }
+
+        // 7. Completed frameId = 0L followed by contiguous incomplete streak keeps tracked set empty
+        run {
+            val r = FrameReassembler.forNetworkMode(isLan = true)
+            assertTrue(r.ingest(videoFrags(0L, 100)[0]) != null)
+            for (fid in 1L..100L) {
+                assertEquals(null, r.ingest(videoFrags(fid, 1800)[0]))
+            }
+            assertEquals(0, r.trackedEvictionCount())
+            assertEquals(98L, r.droppedVideoFrames()) // 1..98 evicted (99, 100 still buffered)
+            assertEquals(null, r.ingest(videoFrags(1L, 1800)[1]))
+            assertEquals(98L, r.droppedVideoFrames())
+            assertTrue(r.ingest(videoFrags(101L, 100)[0]) != null)
+            assertEquals(100L, r.droppedVideoFrames()) // 1..100 exact
+        }
+    }
 }
