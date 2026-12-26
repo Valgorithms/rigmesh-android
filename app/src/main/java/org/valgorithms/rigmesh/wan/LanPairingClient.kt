@@ -7,6 +7,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.valgorithms.rigmesh.protocol.PrivacySanitizer
 import org.valgorithms.rigmesh.security.DeviceIdentity
+import org.valgorithms.rigmesh.security.DiscoveryPolicy
+import org.valgorithms.rigmesh.security.PersistentNodeStore
 import org.valgorithms.rigmesh.security.TrustStore
 import org.valgorithms.rigmesh.security.TrustedPeer
 import java.io.Closeable
@@ -426,6 +428,45 @@ object LanPairingClient {
         return found.values.sortedWith(compareByDescending<DiscoveredLanPeer> { it.pairingOpen }.thenBy { it.label })
     }
 
+    /**
+     * Refresh saved TCP/UDP endpoints for already-trusted peers using verified LAN discovery results.
+     *
+     * @return Number of paired peer endpoints added or updated.
+     */
+    fun refreshPairedEndpoints(
+        store: PersistentNodeStore,
+        discovered: List<DiscoveredLanPeer>,
+    ): Int {
+        val trustStore = store.loadTrustStore()
+        val existing = store.loadPeerEndpoints().toMutableMap()
+        val prefs = store.loadAppPrefs()
+        val lastHost = store.loadLastHostEndpoint()
+        var updated = 0
+
+        for (peer in discovered) {
+            val trusted = trustStore.get(peer.peerId) ?: continue
+            if (trusted.revoked) continue
+            if (!MessageDigest.isEqual(trusted.publicKey, peer.publicKey)) continue
+            val cleanIp = peer.hostIp.trim().trim('[', ']')
+            if (cleanIp.isEmpty() || peer.servicePort !in 1..65535) continue
+            val ep = if (cleanIp.contains(':')) {
+                "[$cleanIp]:${peer.servicePort}"
+            } else {
+                "$cleanIp:${peer.servicePort}"
+            }
+            val prev = existing[peer.peerId]
+            if (prev == ep) continue
+            val shouldUpdateLastHost = peer.peerId == prefs.autoReconnectPeerId ||
+                peer.peerId == prefs.lastConnectedPeerId ||
+                (lastHost != null && prev == lastHost)
+            store.savePeerEndpoint(peer.peerId, ep, updateLastHost = shouldUpdateLastHost)
+            existing[peer.peerId] = ep
+            updated += 1
+        }
+
+        return updated
+    }
+
     fun pairWithPin(
         identity: DeviceIdentity,
         trustStore: TrustStore,
@@ -648,6 +689,7 @@ open class LanPairingResponder(
     offeredScopes: List<String> = LanPairingCrypto.DEFAULT_HOST_SCOPES,
     private val onPeerPaired: ((TrustedPeer, String?) -> Unit)? = null,
     private val onWindowChanged: ((LanPairingWindowStatus) -> Unit)? = null,
+    private val discoveryPolicyProvider: () -> DiscoveryPolicy = { DiscoveryPolicy.LAN_ALL },
 ) : Closeable {
     constructor(
         identity: DeviceIdentity,
@@ -823,8 +865,20 @@ open class LanPairingResponder(
         return when (msg.optString("type")) {
             "discover_probe" -> {
                 val nonceB64 = msg.optString("nonce_b64", "")
-                if (nonceB64.isEmpty() || msg.optString("peer_id") == identity.peerId) return null
+                val probePeerId = msg.optString("peer_id", "").trim()
+                if (nonceB64.isEmpty() || probePeerId == identity.peerId) return null
                 val status = activePairingStatus(now)
+                if (!status.open) {
+                    when (discoveryPolicyProvider()) {
+                        DiscoveryPolicy.OFF -> return null
+                        DiscoveryPolicy.PAIRED_ONLY -> {
+                            if (probePeerId.isEmpty()) return null
+                            val trusted = trustStoreProvider().get(probePeerId)
+                            if (trusted == null || trusted.revoked) return null
+                        }
+                        DiscoveryPolicy.LAN_ALL -> Unit
+                    }
+                }
                 LanPairingCrypto.encodePacket(
                     LanPairingCrypto.buildDiscoverAnnounce(
                         identity = identity,
