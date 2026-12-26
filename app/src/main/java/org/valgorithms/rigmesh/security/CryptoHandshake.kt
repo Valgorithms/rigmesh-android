@@ -226,7 +226,7 @@ class SecureSession(
     private val rxLock = Any()
     private var sendSeq: Long = 0L
     private var recvSeq: Long = 0L
-    private var replayWindowBits: Long = 0L
+    private val replayWindowWords: LongArray = LongArray(REPLAY_WINDOW_WORDS)
     private var bytesEncryptedCount: Long = 0L
     private var bytesDecryptedCount: Long = 0L
 
@@ -321,7 +321,7 @@ class SecureSession(
             }
         } else if (recvSeq > 0L && seq <= recvSeq) {
             val delta = recvSeq - seq
-            if (delta >= 64L || ((replayWindowBits ushr delta.toInt()) and 1L) != 0L) {
+            if (isReplaySeen(delta)) {
                 throw SecurityException("Replay or out-of-window encrypted packet rejected.")
             }
         }
@@ -343,19 +343,63 @@ class SecureSession(
 
         if (!allowOutOfOrderWindow) {
             recvSeq = seq
-        } else if (recvSeq == 0L) {
-            recvSeq = seq
-            replayWindowBits = 1L
-        } else if (seq > recvSeq) {
-            val shift = seq - recvSeq
-            replayWindowBits = if (shift >= 64L) 1L else ((replayWindowBits shl shift.toInt()) or 1L)
-            recvSeq = seq
         } else {
-            val delta = (recvSeq - seq).toInt()
-            replayWindowBits = replayWindowBits or (1L shl delta)
+            recordReplaySeq(seq)
         }
         bytesDecryptedCount += inner.size.toLong()
         plaintext
+    }
+
+    private fun isReplaySeen(delta: Long): Boolean {
+        if (delta >= REPLAY_WINDOW_SIZE.toLong()) {
+            return true
+        }
+        val d = delta.toInt()
+        val wordIdx = d ushr 6
+        val bitIdx = d and 63
+        return ((replayWindowWords[wordIdx] ushr bitIdx) and 1L) != 0L
+    }
+
+    private fun recordReplaySeq(seq: Long) {
+        if (recvSeq == 0L) {
+            recvSeq = seq
+            replayWindowWords.fill(0L)
+            replayWindowWords[0] = 1L
+            return
+        }
+        if (seq > recvSeq) {
+            val shift = seq - recvSeq
+            if (shift >= REPLAY_WINDOW_SIZE.toLong()) {
+                replayWindowWords.fill(0L)
+                replayWindowWords[0] = 1L
+            } else {
+                val s = shift.toInt()
+                val wordShift = s ushr 6
+                val bitShift = s and 63
+                if (bitShift == 0) {
+                    for (i in REPLAY_WINDOW_WORDS - 1 downTo wordShift) {
+                        replayWindowWords[i] = replayWindowWords[i - wordShift]
+                    }
+                } else {
+                    val carryShift = 64 - bitShift
+                    for (i in REPLAY_WINDOW_WORDS - 1 downTo wordShift + 1) {
+                        replayWindowWords[i] = (replayWindowWords[i - wordShift] shl bitShift) or
+                            (replayWindowWords[i - wordShift - 1] ushr carryShift)
+                    }
+                    replayWindowWords[wordShift] = replayWindowWords[0] shl bitShift
+                }
+                for (i in 0 until wordShift) {
+                    replayWindowWords[i] = 0L
+                }
+                replayWindowWords[0] = replayWindowWords[0] or 1L
+            }
+            recvSeq = seq
+        } else {
+            val d = (recvSeq - seq).toInt()
+            val wordIdx = d ushr 6
+            val bitIdx = d and 63
+            replayWindowWords[wordIdx] = replayWindowWords[wordIdx] or (1L shl bitIdx)
+        }
     }
 
     private fun buildNonce(salt: ByteArray, dirTag: String, seqBytes: ByteArray): ByteArray = when (cipherSuite) {
@@ -399,6 +443,8 @@ class SecureSession(
     }
 
     companion object {
+        const val REPLAY_WINDOW_SIZE: Int = 512
+        private const val REPLAY_WINDOW_WORDS: Int = REPLAY_WINDOW_SIZE / 64
         const val MAX_PADDING_BUCKET_BYTES: Int = 4_096
         const val DEFAULT_REKEY_MAX_BYTES: Long = 268_435_456L
         const val DEFAULT_REKEY_MAX_PACKETS: Long = 1_000_000L

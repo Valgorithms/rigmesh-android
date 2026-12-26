@@ -122,6 +122,9 @@ class WanReliabilityAbrZoomPolicyTest {
         assertTrue(StreamReceiverClient.WAN_MAX_FRAGMENT_PAYLOAD + 71 + 48 <= 1280)
 
         // LAN window (2): frame 3 immediately evicts incomplete frame 1
+        assertEquals(2, FrameReassembler.LAN_EVICTION_WINDOW_FRAMES)
+        assertEquals(6, FrameReassembler.WAN_EVICTION_WINDOW_FRAMES)
+        assertEquals(16, FrameReassembler.WAN_MAX_BUFFERED_FRAMES)
         val lanReassembler = FrameReassembler.forNetworkMode(isLan = true)
         val f1Frags = MediaPacketCodec.fragment(
             EncodedMediaFrame(MediaTrack.VIDEO, 1L, 0L, true, "h264", ByteArray(2500) { 1 }),
@@ -135,7 +138,7 @@ class WanReliabilityAbrZoomPolicyTest {
         lanReassembler.ingest(f3Frag[0])
         assertEquals(1L, lanReassembler.droppedVideoFrames())
 
-        // WAN window (4): frame 3 does NOT evict incomplete frame 1 (1 + 4 = 5 > 3),
+        // WAN window (6): frame 3 does NOT evict incomplete frame 1 (1 + 6 = 7 > 3),
         // so frame 1 can still complete out-of-order!
         val wanReassembler = FrameReassembler.forNetworkMode(isLan = false)
         wanReassembler.ingest(f1Frags[0])
@@ -407,5 +410,317 @@ class WanReliabilityAbrZoomPolicyTest {
         val stripped = WanInviteClient.stripForbiddenGuestScopes(LanPairingClient.DEFAULT_ANDROID_SCOPES)
         assertFalse("lifecycle" in stripped)
         assertTrue("stream_view" in stripped)
+    }
+
+    @Test
+    fun replayWindow512HandlesWordBoundariesJumpsAuthFailuresAndStrictMode() {
+        assertEquals(512, org.valgorithms.rigmesh.security.SecureSession.REPLAY_WINDOW_SIZE)
+
+        fun createPair(allowOutOfOrder: Boolean): Pair<org.valgorithms.rigmesh.security.SecureSession, org.valgorithms.rigmesh.security.SecureSession> {
+            val a = DeviceIdentity.generate()
+            val b = DeviceIdentity.generate()
+            val trust = TrustStore().apply {
+                trust(TrustedPeer(a.peerId, a.publicKey, "a"))
+                trust(TrustedPeer(b.peerId, b.publicKey, "b"))
+            }
+            val hsA = SessionHandshake(a, trust, isServer = false)
+            val hsB = SessionHandshake(b, trust, isServer = true)
+            val hA = hsA.createHello()
+            val hB = hsB.createHello()
+            return Pair(
+                hsA.complete(hB, allowOutOfOrderWindow = allowOutOfOrder),
+                hsB.complete(hA, allowOutOfOrderWindow = allowOutOfOrder),
+            )
+        }
+
+        // 1. Out-of-order deltas across every 64-bit word boundary up to 511, plus 512 rejection
+        run {
+            val (tx, rx) = createPair(allowOutOfOrder = true)
+            val pkts = (1..520).map { seq -> tx.encrypt("p$seq".toByteArray()) }
+
+            // Anchor at seq 513 (index 512)
+            assertEquals("p513", String(rx.decrypt(pkts[512])))
+            assertEquals(513L, rx.recvSeq())
+
+            // Duplicate delta = 0 rejected
+            try {
+                rx.decrypt(pkts[512])
+                fail("delta=0 duplicate must be rejected")
+            } catch (_: SecurityException) {
+            }
+
+            // Accept once and reject duplicate at deltas 1, 63, 64, 128, 255, 511
+            for (delta in listOf(1, 63, 64, 128, 255, 511)) {
+                val seq = 513 - delta
+                assertEquals("p$seq", String(rx.decrypt(pkts[seq - 1])))
+                try {
+                    rx.decrypt(pkts[seq - 1])
+                    fail("Duplicate at delta=$delta must be rejected")
+                } catch (_: SecurityException) {
+                }
+            }
+
+            // delta = 512 (seq 1) must be rejected
+            try {
+                rx.decrypt(pkts[0])
+                fail("delta=512 must be rejected")
+            } catch (_: SecurityException) {
+            }
+        }
+
+        // 2. Forward jumps: shift = 1 (bit 63->word 1 carry), 64, 65, and preserving seen bits via ushr
+        run {
+            val (tx, rx) = createPair(allowOutOfOrder = true)
+            val pkts = (1..260).map { seq -> tx.encrypt("j$seq".toByteArray()) }
+
+            assertEquals("j1", String(rx.decrypt(pkts[0])))
+            assertEquals("j2", String(rx.decrypt(pkts[1])))
+            assertEquals("j64", String(rx.decrypt(pkts[63])))
+
+            // shift = 1: carries bit 63 (seq 1) into word 1 bit 0 without sign extension
+            assertEquals("j65", String(rx.decrypt(pkts[64])))
+            for (dupSeq in listOf(1, 2, 64, 65)) {
+                try {
+                    rx.decrypt(pkts[dupSeq - 1])
+                    fail("Seen seq=$dupSeq must be rejected after shift=1")
+                } catch (_: SecurityException) {
+                }
+            }
+            // Unseen seq 3 (delta 62) is still accepted
+            assertEquals("j3", String(rx.decrypt(pkts[2])))
+
+            // shift = 64 (exact word shift): 65 -> 129
+            assertEquals("j129", String(rx.decrypt(pkts[128])))
+            for (dupSeq in listOf(1, 2, 3, 64, 65, 129)) {
+                try {
+                    rx.decrypt(pkts[dupSeq - 1])
+                    fail("Seen seq=$dupSeq must be rejected after shift=64")
+                } catch (_: SecurityException) {
+                }
+            }
+            assertEquals("j4", String(rx.decrypt(pkts[3])))
+
+            // shift = 65 (word shift + intra-word carry): 129 -> 194
+            assertEquals("j194", String(rx.decrypt(pkts[193])))
+            for (dupSeq in listOf(1, 2, 3, 4, 64, 65, 129, 194)) {
+                try {
+                    rx.decrypt(pkts[dupSeq - 1])
+                    fail("Seen seq=$dupSeq must be rejected after shift=65")
+                } catch (_: SecurityException) {
+                }
+            }
+            assertEquals("j128", String(rx.decrypt(pkts[127])))
+        }
+
+        // 3. Large forward jumps: shift = 511, shift = 512, shift > 512
+        run {
+            val (tx, rx) = createPair(allowOutOfOrder = true)
+            val pkts = (1..530).map { seq -> tx.encrypt("l$seq".toByteArray()) }
+
+            assertEquals("l10", String(rx.decrypt(pkts[9])))
+            // shift = 511: 10 -> 521 (seq 10 sits at delta 511 = word 7 bit 63)
+            assertEquals("l521", String(rx.decrypt(pkts[520])))
+            try {
+                rx.decrypt(pkts[9])
+                fail("seq 10 at delta=511 must be rejected as duplicate")
+            } catch (_: SecurityException) {
+            }
+            try {
+                rx.decrypt(pkts[8])
+                fail("seq 9 at delta=512 must be rejected as out-of-window")
+            } catch (_: SecurityException) {
+            }
+            assertEquals("l11", String(rx.decrypt(pkts[10])))
+        }
+        run {
+            val (tx, rx) = createPair(allowOutOfOrder = true)
+            val pkts = (1..620).map { seq -> tx.encrypt("m$seq".toByteArray()) }
+
+            assertEquals("m10", String(rx.decrypt(pkts[9])))
+            // shift = 512: 10 -> 522
+            assertEquals("m522", String(rx.decrypt(pkts[521])))
+            try {
+                rx.decrypt(pkts[9])
+                fail("seq 10 at delta=512 must be rejected")
+            } catch (_: SecurityException) {
+            }
+            assertEquals("m11", String(rx.decrypt(pkts[10])))
+
+            // Large jump > 512: 1 -> 601
+            val (tx2, rx2) = createPair(allowOutOfOrder = true)
+            val pkts2 = (1..610).map { seq -> tx2.encrypt("n$seq".toByteArray()) }
+            assertEquals("n1", String(rx2.decrypt(pkts2[0])))
+            assertEquals("n601", String(rx2.decrypt(pkts2[600])))
+            assertEquals("n90", String(rx2.decrypt(pkts2[89]))) // delta 511
+            try {
+                rx2.decrypt(pkts2[88]) // delta 512
+                fail("delta=512 after large jump must be rejected")
+            } catch (_: SecurityException) {
+            }
+        }
+
+        // 4. Failed AEAD tag must not advance recvSeq or consume window bit
+        run {
+            val (tx, rx) = createPair(allowOutOfOrder = true)
+            val pkts = (1..25).map { seq -> tx.encrypt("a$seq".toByteArray()) }
+            assertEquals("a10", String(rx.decrypt(pkts[9])))
+            assertEquals(10L, rx.recvSeq())
+
+            val badHigh = pkts[19].copyOf().also { it[it.size - 1] = (it[it.size - 1].toInt() xor 0xFF).toByte() }
+            val badLow = pkts[4].copyOf().also { it[it.size - 1] = (it[it.size - 1].toInt() xor 0xFF).toByte() }
+            try {
+                rx.decrypt(badHigh)
+                fail("Tampered high seq must fail auth")
+            } catch (_: SecurityException) {
+            }
+            try {
+                rx.decrypt(badLow)
+                fail("Tampered low seq must fail auth")
+            } catch (_: SecurityException) {
+            }
+            assertEquals(10L, rx.recvSeq())
+            assertEquals("a20", String(rx.decrypt(pkts[19])))
+            assertEquals("a5", String(rx.decrypt(pkts[4])))
+        }
+
+        // 5. Strict sequential mode remains unchanged
+        run {
+            val (tx, rx) = createPair(allowOutOfOrder = false)
+            val p1 = tx.encrypt("s1".toByteArray())
+            val p2 = tx.encrypt("s2".toByteArray())
+            assertEquals("s2", String(rx.decrypt(p2)))
+            try {
+                rx.decrypt(p1)
+                fail("Out-of-order packet must be rejected in strict sequential mode")
+            } catch (_: SecurityException) {
+            }
+            try {
+                rx.decrypt(p2)
+                fail("Duplicate packet must be rejected in strict sequential mode")
+            } catch (_: SecurityException) {
+            }
+        }
+    }
+
+    @Test
+    fun frameReassemblerCountsEvictedAndMissingFramesExactlyOnce() {
+        fun videoFrags(frameId: Long, size: Int): List<ByteArray> = MediaPacketCodec.fragment(
+            EncodedMediaFrame(MediaTrack.VIDEO, frameId, frameId * 33_333L, frameId == 1L, "h264", ByteArray(size) { frameId.toByte() }),
+            1152,
+        )
+
+        // 1. LAN: evicted incomplete frame 2 followed by completed frame 4 counts 2 drops (2, 3), NOT 3
+        run {
+            val r = FrameReassembler.forNetworkMode(isLan = true)
+            assertTrue(r.ingest(videoFrags(1, 100)[0]) != null)
+            val f2 = videoFrags(2, 2500)
+            assertEquals(null, r.ingest(f2[0]))
+            assertTrue(r.ingest(videoFrags(4, 100)[0]) != null)
+            assertEquals(2L, r.completedVideoFrames())
+            assertEquals(2L, r.droppedVideoFrames())
+        }
+
+        // 2. LAN: evicted incomplete frame 2 followed by completed frame 3 counts exactly 1 drop (NOT 2)
+        run {
+            val r = FrameReassembler.forNetworkMode(isLan = true)
+            assertTrue(r.ingest(videoFrags(1, 100)[0]) != null)
+            val f2 = videoFrags(2, 2500)
+            val f3 = videoFrags(3, 1800)
+            val f4 = videoFrags(4, 1800)
+            assertEquals(null, r.ingest(f2[0]))
+            assertEquals(null, r.ingest(f3[0]))
+            assertEquals(null, r.ingest(f4[0])) // evicts frame 2 at the tail
+            assertEquals(1L, r.droppedVideoFrames())
+            assertTrue(r.ingest(f3[1]) != null) // completes frame 3, gap is {2} already counted
+            assertEquals(1L, r.droppedVideoFrames())
+        }
+
+        // 3. WAN: gap without eviction counts exact missing frames
+        run {
+            val r = FrameReassembler.forNetworkMode(isLan = false)
+            assertTrue(r.ingest(videoFrags(1, 100)[0]) != null)
+            assertTrue(r.ingest(videoFrags(4, 100)[0]) != null)
+            assertEquals(2L, r.droppedVideoFrames())
+        }
+
+        // 4. Duplicate late fragments for an evicted frame are ignored and never double-counted
+        run {
+            val r = FrameReassembler.forNetworkMode(isLan = true)
+            assertTrue(r.ingest(videoFrags(1, 100)[0]) != null)
+            val f2 = videoFrags(2, 2500)
+            val f4 = videoFrags(4, 1800)
+            assertEquals(null, r.ingest(f2[0]))
+            assertEquals(null, r.ingest(f4[0])) // evicts frame 2
+            assertEquals(1L, r.droppedVideoFrames())
+            assertEquals(null, r.ingest(f2[0])) // duplicate evicted frag
+            assertEquals(null, r.ingest(f2[1]))
+            assertEquals(null, r.ingest(f2[2]))
+            assertEquals(1L, r.droppedVideoFrames())
+            assertTrue(r.ingest(f4[1]) != null)
+            assertEquals(2L, r.droppedVideoFrames())
+        }
+
+        // 5. WAN window = 6: frame 6 does not evict frame 1; frame 7 evicts frame 1
+        run {
+            val r = FrameReassembler.forNetworkMode(isLan = false)
+            val f1 = videoFrags(1, 2500)
+            val f6 = videoFrags(6, 1800)
+            val f7 = videoFrags(7, 1800)
+            assertEquals(null, r.ingest(f1[0]))
+            assertEquals(null, r.ingest(f6[0]))
+            assertEquals(0L, r.droppedVideoFrames())
+            assertEquals(null, r.ingest(f7[0]))
+            assertEquals(1L, r.droppedVideoFrames())
+        }
+
+        // 6. WAN: evictOlderVideoBuffers clears incomplete frame inside gap without double-counting
+        run {
+            val r = FrameReassembler.forNetworkMode(isLan = false)
+            assertTrue(r.ingest(videoFrags(1, 100)[0]) != null)
+            val f2 = videoFrags(2, 2500)
+            assertEquals(null, r.ingest(f2[0]))
+            assertTrue(r.ingest(videoFrags(4, 100)[0]) != null)
+            assertEquals(2L, r.droppedVideoFrames())
+            assertEquals(null, r.ingest(f2[1]))
+            assertEquals(2L, r.droppedVideoFrames())
+        }
+
+        // 7. WAN: incomplete frame 1 buffered before frame 2 completes is counted once on subsequent eviction
+        run {
+            val r = FrameReassembler.forNetworkMode(isLan = false)
+            val f1 = videoFrags(1, 2500)
+            assertEquals(null, r.ingest(f1[0]))
+            assertTrue(r.ingest(videoFrags(2, 100)[0]) != null)
+            assertTrue(r.ingest(videoFrags(4, 100)[0]) != null)
+            assertEquals(2L, r.droppedVideoFrames()) // frame 1 + frame 3
+        }
+
+        // 8. Bounded eviction history: contiguous incomplete streak (2..200) keeps tracked set empty
+        run {
+            val r = FrameReassembler.forNetworkMode(isLan = true)
+            assertTrue(r.ingest(videoFrags(1, 100)[0]) != null)
+            for (fid in 2L..200L) {
+                assertEquals(null, r.ingest(videoFrags(fid, 1800)[0]))
+            }
+            assertEquals(0, r.trackedEvictionCount())
+            assertEquals(197L, r.droppedVideoFrames()) // 2..198 evicted (199, 200 still buffered)
+            assertEquals(null, r.ingest(videoFrags(50, 1800)[1])) // late frag rejected
+            assertEquals(197L, r.droppedVideoFrames())
+            assertTrue(r.ingest(videoFrags(201, 100)[0]) != null)
+            assertEquals(199L, r.droppedVideoFrames()) // 2..200 exact
+        }
+
+        // 9. Bounded eviction history: non-contiguous incomplete streak (even frames 2..200) caps set and preserves exact count
+        run {
+            val r = FrameReassembler.forNetworkMode(isLan = true)
+            assertTrue(r.ingest(videoFrags(1, 100)[0]) != null)
+            for (fid in 2L..200L step 2L) {
+                assertEquals(null, r.ingest(videoFrags(fid, 1800)[0]))
+                assertTrue(r.trackedEvictionCount() <= FrameReassembler.DEFAULT_MAX_TRACKED_EVICTIONS)
+            }
+            assertEquals(null, r.ingest(videoFrags(20, 1800)[1])) // late frag rejected behind promoted floor
+            assertTrue(r.ingest(videoFrags(201, 100)[0]) != null)
+            assertEquals(199L, r.droppedVideoFrames()) // 2..200 exact
+        }
     }
 }
