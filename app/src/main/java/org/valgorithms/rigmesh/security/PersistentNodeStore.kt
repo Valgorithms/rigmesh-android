@@ -46,6 +46,7 @@ data class AndroidAppPrefs(
     val rememberedWorkerEnabled: Boolean = false,
     val startHostOnBoot: Boolean = false,
     val unattendedRemoteControl: Boolean = false,
+    val keepScreenAwakeWhileHosting: Boolean = false,
     val preferredScaleMode: String = "fit",
     val aiAutonomyTier: AiAutonomyTier = AiAutonomyTier.OFF,
     val agentUiTreeEnabled: Boolean = false,
@@ -244,6 +245,7 @@ class PersistentNodeStore(private val baseDir: File) {
                 rememberedWorkerEnabled = obj.optBoolean("remembered_worker_enabled", false),
                 startHostOnBoot = obj.optBoolean("start_host_on_boot", false),
                 unattendedRemoteControl = obj.optBoolean("unattended_remote_control", false),
+                keepScreenAwakeWhileHosting = obj.optBoolean("keep_screen_awake_while_hosting", false),
                 preferredScaleMode = scaleMode,
                 aiAutonomyTier = AiAutonomyTier.fromWire(obj.optString("ai_autonomy_tier", AiAutonomyTier.OFF.wireValue)),
                 agentUiTreeEnabled = obj.optBoolean("agent_ui_tree_enabled", false),
@@ -268,6 +270,7 @@ class PersistentNodeStore(private val baseDir: File) {
             .put("remembered_worker_enabled", prefs.rememberedWorkerEnabled)
             .put("start_host_on_boot", prefs.startHostOnBoot)
             .put("unattended_remote_control", prefs.unattendedRemoteControl)
+            .put("keep_screen_awake_while_hosting", prefs.keepScreenAwakeWhileHosting)
             .put("preferred_scale_mode", scaleMode)
             .put("ai_autonomy_tier", prefs.aiAutonomyTier.wireValue)
             .put("agent_ui_tree_enabled", prefs.agentUiTreeEnabled)

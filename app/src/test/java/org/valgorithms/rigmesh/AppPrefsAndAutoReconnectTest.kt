@@ -47,6 +47,7 @@ class AppPrefsAndAutoReconnectTest {
             assertFalse(defaults.rememberedWorkerEnabled)
             assertFalse(defaults.startHostOnBoot)
             assertFalse(defaults.unattendedRemoteControl)
+            assertFalse(defaults.keepScreenAwakeWhileHosting)
             assertEquals("fit", defaults.preferredScaleMode)
 
             val longId = "p".repeat(80)
@@ -60,6 +61,7 @@ class AppPrefsAndAutoReconnectTest {
                     rememberedWorkerEnabled = true,
                     startHostOnBoot = true,
                     unattendedRemoteControl = true,
+                    keepScreenAwakeWhileHosting = true,
                     preferredScaleMode = "FILL",
                 )
             }
@@ -72,6 +74,7 @@ class AppPrefsAndAutoReconnectTest {
             assertTrue(loaded.rememberedWorkerEnabled)
             assertTrue(loaded.startHostOnBoot)
             assertTrue(loaded.unattendedRemoteControl)
+            assertTrue(loaded.keepScreenAwakeWhileHosting)
             assertEquals("fill", loaded.preferredScaleMode)
             assertEquals(saved.discoveryPolicy, loaded.discoveryPolicy)
 

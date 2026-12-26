@@ -210,6 +210,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnSelectReconnectTarget: Button
     private lateinit var swUnattendedControl: SwitchMaterial
     private lateinit var swStartHostOnBoot: SwitchMaterial
+    private lateinit var swKeepScreenAwake: SwitchMaterial
     private lateinit var tvAutomationStatus: TextView
     private lateinit var tvAiAutonomyValue: TextView
     private lateinit var btnAiAutonomyTier: Button
@@ -341,6 +342,7 @@ class MainActivity : AppCompatActivity() {
         btnSelectReconnectTarget = findViewById(R.id.btnSelectReconnectTarget)
         swUnattendedControl = findViewById(R.id.swUnattendedControl)
         swStartHostOnBoot = findViewById(R.id.swStartHostOnBoot)
+        swKeepScreenAwake = findViewById(R.id.swKeepScreenAwake)
         tvAutomationStatus = findViewById(R.id.tvAutomationStatus)
         tvAiAutonomyValue = findViewById(R.id.tvAiAutonomyValue)
         btnAiAutonomyTier = findViewById(R.id.btnAiAutonomyTier)
@@ -534,6 +536,23 @@ class MainActivity : AppCompatActivity() {
         swStartHostOnBoot.setOnCheckedChangeListener { _, isChecked ->
             if (restoringAutomationUi) return@setOnCheckedChangeListener
             store.updateAppPrefs { it.copy(startHostOnBoot = isChecked) }
+            refreshAutomationUi(store, RigmeshNodeService.currentStatus)
+        }
+
+        swKeepScreenAwake.setOnCheckedChangeListener { _, isChecked ->
+            if (restoringAutomationUi) return@setOnCheckedChangeListener
+            store.updateAppPrefs { it.copy(keepScreenAwakeWhileHosting = isChecked) }
+            if (RigmeshNodeService.isRunning) {
+                try {
+                    startService(
+                        Intent(this, RigmeshNodeService::class.java).apply {
+                            action = RigmeshNodeService.ACTION_APPLY_PREFS
+                        },
+                    )
+                } catch (_: Exception) {
+                }
+            }
+            updateKeepScreenOnFlag()
             refreshAutomationUi(store, RigmeshNodeService.currentStatus)
         }
 
@@ -1154,7 +1173,7 @@ class MainActivity : AppCompatActivity() {
                                 val modeText = if (isLive) "LIVE" else "DRY-RUN: $driver"
                                 runOnUiThread {
                                     if (isFinishing || isDestroyed) return@runOnUiThread
-                                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                                    updateKeepScreenOnFlag()
                                     updateVideoSurfaceLayout()
                                     tvVideoStats.text = "Waiting for keyframe (${width}x${height})..."
                                     viewTouchpad.text = if (isLive) {
@@ -2342,7 +2361,7 @@ class MainActivity : AppCompatActivity() {
         tvVideoStats.visibility = View.VISIBLE
         btnShowHud.visibility = View.GONE
 
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        updateKeepScreenOnFlag()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val params = window.attributes
             originalCutoutMode = params.layoutInDisplayCutoutMode
@@ -2381,9 +2400,7 @@ class MainActivity : AppCompatActivity() {
             window.attributes = params
         }
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        if (activeStreamClient == null) {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
+        updateKeepScreenOnFlag()
         videoViewportFrame.post {
             updateVideoSurfaceLayout()
             maybeInstallPendingApk()
@@ -2435,10 +2452,8 @@ class MainActivity : AppCompatActivity() {
             if (::surfaceStreamVideo.isInitialized && ::videoViewportFrame.isInitialized) {
                 applyVideoZoomTransform()
             }
-            if (!isFullscreen && !isFinishing && !isDestroyed) {
-                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            }
             if (!isFinishing && !isDestroyed) {
+                updateKeepScreenOnFlag()
                 maybeInstallPendingApk()
             }
         }
@@ -2467,11 +2482,12 @@ class MainActivity : AppCompatActivity() {
         }
         tvPhoneHostStatus.text = statusOverride ?: if (sharing) {
             val touchLabel = if (touchEnabled) "Remote Touch READY" else "Video Only (enable Accessibility for touch)"
-            "Sharing phone screen on UDP :${RigmeshHostStreamService.HOST_UDP_PORT} • $touchLabel"
+            "Sharing phone screen on UDP :${RigmeshHostStreamService.HOST_UDP_PORT} • $touchLabel (${RigmeshHostStreamService.powerLockState.summaryLabel()})"
         } else {
             val touchLabel = if (touchEnabled) "Accessibility enabled" else "Accessibility OFF (observe-only until enabled)"
             "Phone screen sharing is OFF • $touchLabel"
         }
+        updateKeepScreenOnFlag()
     }
 
     private fun formatRemaining(seconds: Int): String {
@@ -2543,6 +2559,10 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshPhoneHostUi(null)
         refreshHostPairingUi(RigmeshNodeService.currentStatus)
+        if (::nodeStore.isInitialized) {
+            refreshAutomationUi(nodeStore, RigmeshNodeService.currentStatus)
+        }
+        updateKeepScreenOnFlag()
         if (::nodeStore.isInitialized && ::tvUpdateView.isInitialized && nodeStore.loadAutoUpdateEnabled()) {
             maybeInstallPendingApk()
             val now = System.currentTimeMillis()
@@ -3216,6 +3236,9 @@ class MainActivity : AppCompatActivity() {
             swAutoReconnect.isChecked = prefs.autoReconnectEnabled
             swUnattendedControl.isChecked = prefs.unattendedRemoteControl
             swStartHostOnBoot.isChecked = prefs.startHostOnBoot
+            if (::swKeepScreenAwake.isInitialized) {
+                swKeepScreenAwake.isChecked = prefs.keepScreenAwakeWhileHosting
+            }
 
             val trust = store.loadTrustStore()
             val targetLabel = if (prefs.autoReconnectPeerId.isNotBlank()) {
@@ -3238,7 +3261,25 @@ class MainActivity : AppCompatActivity() {
                 else ->
                     "Unattended touch host OFF"
             }
-            tvAutomationStatus.text = "$unattendedText • On stock Android, screen video sharing still requires a one-time MediaProjection prompt per capture session."
+            val nowUnix = System.currentTimeMillis() / 1000L
+            val leaseRem = (status.remoteKeepAwakeUntilUnix - nowUnix).coerceAtLeast(0L)
+            val estopped = prefs.agentEmergencyStopped || status.agentEmergencyStopped
+            val awakeNote = when {
+                RigmeshHostStreamService.isSharing && RigmeshHostStreamService.powerLockState.screenLockHeld ->
+                    "Screen keep-awake ON (screen share)"
+                estopped && prefs.keepScreenAwakeWhileHosting ->
+                    "Screen keep-awake paused (Emergency Stop)"
+                status.screenAwakeHeld && leaseRem > 0L ->
+                    "Screen keep-awake ON (remote lease ${leaseRem}s)"
+                status.screenAwakeHeld ->
+                    "Screen keep-awake ON (hosting)"
+                prefs.keepScreenAwakeWhileHosting ->
+                    "Screen keep-awake armed (activates while hosting)"
+                else ->
+                    "Screen keep-awake OFF"
+            }
+            tvAutomationStatus.text = "$unattendedText • $awakeNote • On stock Android, screen video sharing still requires a one-time MediaProjection prompt per capture session."
+            updateKeepScreenOnFlag()
 
             if (::tvAiAutonomyValue.isInitialized) {
                 val tierLabel = when (prefs.aiAutonomyTier) {
@@ -3262,6 +3303,31 @@ class MainActivity : AppCompatActivity() {
             }
         } finally {
             restoringAutomationUi = prevRestoring
+        }
+    }
+
+    private fun updateKeepScreenOnFlag() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            runOnUiThread { updateKeepScreenOnFlag() }
+            return
+        }
+        if (isFinishing || isDestroyed) return
+        val prefs = if (::nodeStore.isInitialized) nodeStore.loadAppPrefs() else null
+        val status = RigmeshNodeService.currentStatus
+        val estopped = (prefs?.agentEmergencyStopped == true) || status.agentEmergencyStopped
+        val anyHostActive = status.workerEnabled ||
+            status.screenShareActive ||
+            status.unattendedControlActive ||
+            (prefs?.aiAutonomyTier ?: status.aiAutonomyTier) != AiAutonomyTier.OFF
+        val keepOn = isFullscreen ||
+            activeStreamClient != null ||
+            RigmeshHostStreamService.isSharing ||
+            (!estopped && status.screenAwakeHeld) ||
+            (prefs?.keepScreenAwakeWhileHosting == true && RigmeshNodeService.isRunning && anyHostActive && !estopped)
+        if (keepOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 

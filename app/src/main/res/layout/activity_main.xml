@@ -607,6 +607,13 @@
                     android:layout_marginTop="4dp"
                     android:text="Start opted-in host services on boot" />
 
+                <com.google.android.material.switchmaterial.SwitchMaterial
+                    android:id="@+id/swKeepScreenAwake"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="@string/automation_keep_screen_awake" />
+
                 <TextView
                     android:id="@+id/tvAutomationStatus"
                     android:layout_width="match_parent"

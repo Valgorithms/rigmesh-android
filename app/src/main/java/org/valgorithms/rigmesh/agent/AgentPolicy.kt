@@ -47,6 +47,7 @@ object AgentPolicy {
         "agent_window_focus",
         "agent_launch_app",
         "agent_open_url",
+        "agent_keep_awake",
         "agent_file_write",
         "agent_file_delete",
         "agent_audio_control",
@@ -83,6 +84,7 @@ object AgentPolicy {
         "agent_window_focus",
         "agent_launch_app",
         "agent_open_url",
+        "agent_keep_awake",
         "agent_exec",
         -> "control"
         "agent_file_list",

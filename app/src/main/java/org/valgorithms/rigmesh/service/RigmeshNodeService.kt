@@ -58,6 +58,9 @@ data class HostNodeStatus(
     val discoveryPolicy: DiscoveryPolicy = DiscoveryPolicy.LAN_ALL,
     val aiAutonomyTier: AiAutonomyTier = AiAutonomyTier.OFF,
     val agentEmergencyStopped: Boolean = false,
+    val keepScreenAwakePref: Boolean = false,
+    val screenAwakeHeld: Boolean = false,
+    val remoteKeepAwakeUntilUnix: Long = 0L,
     val pairing: LanPairingWindowStatus = LanPairingWindowStatus(
         open = false,
         formattedPin = null,
@@ -72,17 +75,26 @@ class RigmeshNodeService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val trustLock = Any()
     private val udpLock = Any()
+    private val keepAwakeLock = Any()
     private var workerServer: AndroidWorkerServer? = null
     private var agentControlHandler: AndroidAgentControlHandler? = null
     private var workerLanBound: Boolean = false
-    private var workerEnabled: Boolean = false
-    private var screenShareActive: Boolean = false
+    @Volatile private var workerEnabled: Boolean = false
+    @Volatile private var screenShareActive: Boolean = false
     private var unattendedUdpServer: AndroidUdpLoopbackServer? = null
     private var unattendedController: AndroidHostSessionController? = null
+    private var nodePowerLocks: HostPowerLocks? = null
+    private var keepAwakeScheduler: ScheduledExecutorService? = null
+    private var keepAwakeExpiryFuture: ScheduledFuture<*>? = null
+    private var keepAwakeLeaseGen: Long = 0L
+    @Volatile private var serviceDestroyed: Boolean = false
     @Volatile private var unattendedControlActive: Boolean = false
     @Volatile private var discoveryPolicy: DiscoveryPolicy = DiscoveryPolicy.LAN_ALL
     @Volatile private var aiAutonomyTier: AiAutonomyTier = AiAutonomyTier.OFF
     @Volatile private var agentEmergencyStopped: Boolean = false
+    @Volatile private var keepScreenAwakePref: Boolean = false
+    @Volatile private var screenAwakeHeld: Boolean = false
+    @Volatile private var remoteKeepAwakeUntilUnix: Long = 0L
     private var lanResponder: LanPairingResponder? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var pairingExpiryScheduler: ScheduledExecutorService? = null
@@ -102,6 +114,7 @@ class RigmeshNodeService : Service() {
         discoveryPolicy = initialPrefs.discoveryPolicy
         aiAutonomyTier = initialPrefs.aiAutonomyTier
         agentEmergencyStopped = initialPrefs.agentEmergencyStopped
+        keepScreenAwakePref = initialPrefs.keepScreenAwakeWhileHosting
         syncAgentAccessibilityFlags(initialPrefs)
         val action = intent?.action ?: ACTION_START
 
@@ -114,6 +127,7 @@ class RigmeshNodeService : Service() {
                     shutdownAll("Worker listener stopped.")
                     stopSelf()
                 } else {
+                    syncKeepScreenAwake()
                     emitStatus("Worker listener stopped; active host services remain running.")
                     updateHostNotification()
                 }
@@ -162,6 +176,7 @@ class RigmeshNodeService : Service() {
                     isRunning = true
                     startHostForegroundNotification(buildNotificationText())
                     ensureDiscoveryResponder(store)
+                    syncKeepScreenAwake()
                     emitStatus("Discoverable on LAN while phone screen sharing is active.")
                     updateHostNotification()
                 } else {
@@ -173,6 +188,7 @@ class RigmeshNodeService : Service() {
                         shutdownAll("Phone screen sharing and LAN discovery stopped.")
                         stopSelf()
                     } else {
+                        syncKeepScreenAwake()
                         emitStatus("Phone screen sharing stopped.")
                         updateHostNotification()
                     }
@@ -185,6 +201,7 @@ class RigmeshNodeService : Service() {
                 discoveryPolicy = prefs.discoveryPolicy
                 aiAutonomyTier = prefs.aiAutonomyTier
                 agentEmergencyStopped = prefs.agentEmergencyStopped
+                keepScreenAwakePref = prefs.keepScreenAwakeWhileHosting
                 syncAgentAccessibilityFlags(prefs)
                 if (prefs.rememberedWorkerEnabled || prefs.aiAutonomyTier != AiAutonomyTier.OFF) {
                     workerEnabled = prefs.rememberedWorkerEnabled
@@ -199,6 +216,7 @@ class RigmeshNodeService : Service() {
                     isRunning = true
                     startHostForegroundNotification(buildNotificationText())
                     ensureDiscoveryResponder(store)
+                    syncKeepScreenAwake()
                     emitStatus("Restored saved host services (policy=${discoveryPolicy.wireValue}, ai=${aiAutonomyTier.wireValue}).")
                     updateHostNotification()
                 } else {
@@ -213,6 +231,7 @@ class RigmeshNodeService : Service() {
                 discoveryPolicy = prefs.discoveryPolicy
                 aiAutonomyTier = prefs.aiAutonomyTier
                 agentEmergencyStopped = prefs.agentEmergencyStopped
+                keepScreenAwakePref = prefs.keepScreenAwakeWhileHosting
                 syncAgentAccessibilityFlags(prefs)
                 if (prefs.aiAutonomyTier != AiAutonomyTier.OFF) {
                     ensureWorkerServer(store)
@@ -226,6 +245,7 @@ class RigmeshNodeService : Service() {
                     isRunning = true
                     startHostForegroundNotification(buildNotificationText())
                     ensureDiscoveryResponder(store)
+                    syncKeepScreenAwake()
                     emitStatus("Applied automation preferences (policy=${discoveryPolicy.wireValue}, ai=${aiAutonomyTier.wireValue}).")
                     updateHostNotification()
                 } else {
@@ -244,8 +264,11 @@ class RigmeshNodeService : Service() {
                 val updated = store.updateAppPrefs { it.copy(agentEmergencyStopped = nextStopped) }
                 agentEmergencyStopped = updated.agentEmergencyStopped
                 aiAutonomyTier = updated.aiAutonomyTier
+                keepScreenAwakePref = updated.keepScreenAwakeWhileHosting
                 syncAgentAccessibilityFlags(updated)
                 if (shouldKeepServiceAlive()) {
+                    isRunning = true
+                    syncKeepScreenAwake()
                     emitStatus(if (nextStopped) "AI Emergency Stop ENABLED." else "AI Emergency Stop cleared.")
                     updateHostNotification()
                 } else {
@@ -259,6 +282,7 @@ class RigmeshNodeService : Service() {
                 val enabled = intent?.getBooleanExtra(EXTRA_ENABLED, false) ?: false
                 val updated = store.updateAppPrefs { it.copy(unattendedRemoteControl = enabled) }
                 discoveryPolicy = updated.discoveryPolicy
+                keepScreenAwakePref = updated.keepScreenAwakeWhileHosting
                 if (enabled && !screenShareActive) {
                     ensureUnattendedUdpHost(store)
                 } else if (!enabled) {
@@ -268,6 +292,7 @@ class RigmeshNodeService : Service() {
                     isRunning = true
                     startHostForegroundNotification(buildNotificationText())
                     ensureDiscoveryResponder(store)
+                    syncKeepScreenAwake()
                     val msg = if (unattendedControlActive) {
                         "Unattended remote touch host active on UDP :${RigmeshHostStreamService.HOST_UDP_PORT}."
                     } else if (enabled) {
@@ -296,6 +321,7 @@ class RigmeshNodeService : Service() {
                 }
                 ensureDiscoveryResponder(store)
                 ensureUpdateScheduler(store)
+                syncKeepScreenAwake()
                 val msg = if (workerLanBound) {
                     "Worker listener active on port ${workerServer?.boundPort ?: DEFAULT_SERVICE_PORT} (discoverable on UDP :${lanResponder?.boundPort ?: 0})."
                 } else {
@@ -308,9 +334,165 @@ class RigmeshNodeService : Service() {
         }
     }
 
+    private fun remoteKeepAwakeRemainingSec(nowUnix: Long = System.currentTimeMillis() / 1000L): Long {
+        val until = remoteKeepAwakeUntilUnix
+        return if (until > nowUnix) until - nowUnix else 0L
+    }
+
+    private fun isAnyHostServiceActive(): Boolean =
+        workerEnabled || screenShareActive || unattendedControlActive || aiAutonomyTier != AiAutonomyTier.OFF
+
     private fun shouldKeepServiceAlive(): Boolean {
         val pairingOpen = lanResponder?.isPairingOpen() == true
-        return workerEnabled || screenShareActive || unattendedControlActive || pairingOpen || aiAutonomyTier != AiAutonomyTier.OFF
+        return isAnyHostServiceActive() ||
+            pairingOpen ||
+            remoteKeepAwakeRemainingSec() > 0L
+    }
+
+    private fun syncKeepScreenAwake() {
+        synchronized(keepAwakeLock) {
+            if (serviceDestroyed || !isRunning) {
+                keepAwakeExpiryFuture?.cancel(false)
+                keepAwakeExpiryFuture = null
+                remoteKeepAwakeUntilUnix = 0L
+                try {
+                    nodePowerLocks?.release()
+                } catch (_: Throwable) {
+                }
+                screenAwakeHeld = false
+                return
+            }
+            if (agentEmergencyStopped) {
+                keepAwakeLeaseGen++
+                keepAwakeExpiryFuture?.cancel(false)
+                keepAwakeExpiryFuture = null
+                remoteKeepAwakeUntilUnix = 0L
+            }
+            val remaining = remoteKeepAwakeRemainingSec()
+            if (remaining <= 0L) {
+                keepAwakeExpiryFuture?.cancel(false)
+                keepAwakeExpiryFuture = null
+                remoteKeepAwakeUntilUnix = 0L
+            }
+            val shouldHold = KeepAwakeLeasePolicy.shouldHoldScreenAwake(
+                prefEnabled = keepScreenAwakePref,
+                remoteLeaseRemainingSeconds = remaining,
+                emergencyStopped = agentEmergencyStopped,
+                anyHostServiceActive = isAnyHostServiceActive(),
+            )
+            if (shouldHold) {
+                val locks = nodePowerLocks ?: HostPowerLocks.fromContext(
+                    context = applicationContext,
+                    tagPrefix = "rigmesh:node-host",
+                    includeWifiLock = false,
+                    includeScreenLock = true,
+                ).also { nodePowerLocks = it }
+                val st = locks.acquireScreenAndCpu()
+                screenAwakeHeld = st.screenLockHeld
+            } else {
+                try {
+                    nodePowerLocks?.release()
+                } catch (_: Throwable) {
+                }
+                screenAwakeHeld = false
+            }
+        }
+    }
+
+    private fun setRemoteKeepAwakeLease(enabled: Boolean, durationSeconds: Int): JSONObject {
+        val clamped: Int
+        val remaining: Long
+        val held: Boolean
+        synchronized(keepAwakeLock) {
+            if (serviceDestroyed || !isRunning) {
+                return JSONObject()
+                    .put("ok", false)
+                    .put("agent_error", "Host service is stopping.")
+                    .put("provenance", "measured")
+            }
+            if (enabled && agentEmergencyStopped) {
+                return JSONObject()
+                    .put("ok", false)
+                    .put("agent_error", "Emergency stop is active on this device.")
+                    .put("provenance", "measured")
+            }
+            keepAwakeExpiryFuture?.cancel(false)
+            keepAwakeExpiryFuture = null
+            val leaseGen = ++keepAwakeLeaseGen
+            if (!enabled) {
+                remoteKeepAwakeUntilUnix = 0L
+                clamped = 0
+            } else {
+                clamped = KeepAwakeLeasePolicy.clampLeaseSeconds(durationSeconds)
+                val nowUnix = System.currentTimeMillis() / 1000L
+                remoteKeepAwakeUntilUnix = nowUnix + clamped.toLong()
+                val scheduler = keepAwakeScheduler ?: Executors.newSingleThreadScheduledExecutor { r ->
+                    Thread(r, "rigmesh-keepawake-timer").apply { isDaemon = true }
+                }.also {
+                    keepAwakeScheduler = it
+                }
+                keepAwakeExpiryFuture = scheduler.schedule({
+                    synchronized(keepAwakeLock) {
+                        if (serviceDestroyed || !isRunning || keepAwakeLeaseGen != leaseGen) {
+                            return@schedule
+                        }
+                        remoteKeepAwakeUntilUnix = 0L
+                        keepAwakeExpiryFuture = null
+                        syncKeepScreenAwake()
+                    }
+                    mainHandler.post {
+                        if (serviceDestroyed || !isRunning) return@post
+                        if (!shouldKeepServiceAlive()) {
+                            shutdownAll("Remote keep-awake lease expired.")
+                            stopSelf()
+                        } else {
+                            emitStatus("Remote keep-awake lease expired.")
+                            updateHostNotification()
+                        }
+                    }
+                }, clamped.toLong(), TimeUnit.SECONDS)
+            }
+            syncKeepScreenAwake()
+            remaining = remoteKeepAwakeRemainingSec()
+            held = screenAwakeHeld
+        }
+        mainHandler.post {
+            if (serviceDestroyed || !isRunning) return@post
+            emitStatus(
+                if (enabled && remaining > 0L) {
+                    "Remote screen keep-awake active (${remaining}s lease)."
+                } else {
+                    "Remote screen keep-awake released."
+                },
+            )
+            updateHostNotification()
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("keep_awake_active", held)
+            .put("pref_enabled", keepScreenAwakePref)
+            .put("duration_seconds", clamped)
+            .put("lease_remaining_sec", remaining)
+            .put("provenance", "measured")
+    }
+
+    private fun releaseNodePowerLocks(clearInstance: Boolean = false) {
+        synchronized(keepAwakeLock) {
+            keepAwakeLeaseGen++
+            keepAwakeExpiryFuture?.cancel(false)
+            keepAwakeExpiryFuture = null
+            keepAwakeScheduler?.shutdownNow()
+            keepAwakeScheduler = null
+            remoteKeepAwakeUntilUnix = 0L
+            try {
+                nodePowerLocks?.release()
+            } catch (_: Throwable) {
+            }
+            if (clearInstance) {
+                nodePowerLocks = null
+            }
+            screenAwakeHeld = false
+        }
     }
 
     private fun syncAgentAccessibilityFlags(prefs: org.valgorithms.rigmesh.security.AndroidAppPrefs) {
@@ -430,10 +612,21 @@ class RigmeshNodeService : Service() {
             onEmergencyStopChanged = { stopped ->
                 agentEmergencyStopped = stopped
                 syncAgentAccessibilityFlags(store.loadAppPrefs())
+                syncKeepScreenAwake()
                 mainHandler.post {
+                    if (serviceDestroyed || !isRunning) return@post
                     emitStatus(if (stopped) "AI Emergency Stop ENABLED remotely." else "AI Emergency Stop cleared remotely.")
                     updateHostNotification()
                 }
+            },
+            keepAwakeStatusProvider = {
+                JSONObject()
+                    .put("active", screenAwakeHeld || RigmeshHostStreamService.powerLockState.screenLockHeld)
+                    .put("pref_enabled", keepScreenAwakePref)
+                    .put("lease_remaining_sec", remoteKeepAwakeRemainingSec())
+            },
+            keepAwakeControlProvider = { enabled, durationSec ->
+                setRemoteKeepAwakeLease(enabled, durationSec)
             },
         )
         agentControlHandler = handler
@@ -643,6 +836,7 @@ class RigmeshNodeService : Service() {
         if (store.loadAppPrefs().unattendedRemoteControl && !screenShareActive) {
             ensureUnattendedUdpHost(store)
         }
+        syncKeepScreenAwake()
         emitStatus("Paired with ${peer.label} via LAN PIN.")
         updateHostNotification()
         mainHandler.post {
@@ -843,6 +1037,9 @@ class RigmeshNodeService : Service() {
             discoveryPolicy = discoveryPolicy,
             aiAutonomyTier = aiAutonomyTier,
             agentEmergencyStopped = agentEmergencyStopped,
+            keepScreenAwakePref = keepScreenAwakePref,
+            screenAwakeHeld = screenAwakeHeld,
+            remoteKeepAwakeUntilUnix = remoteKeepAwakeUntilUnix,
             pairing = lanResponder?.activePairingStatus() ?: LanPairingWindowStatus(false, null, 0, 0, 0L),
             statusMessage = message,
         )
@@ -975,13 +1172,17 @@ class RigmeshNodeService : Service() {
     }
 
     private fun shutdownAll(message: String) {
-        workerEnabled = false
-        screenShareActive = false
-        isWorkerEnabled = false
-        isRunning = false
-        stopUnattendedUdpHost(clearRemoteControlFlag = true)
-        stopWorker()
-        stopDiscoveryResponder()
+        try {
+            workerEnabled = false
+            screenShareActive = false
+            isWorkerEnabled = false
+            isRunning = false
+            stopUnattendedUdpHost(clearRemoteControlFlag = true)
+            stopWorker()
+            stopDiscoveryResponder()
+        } finally {
+            releaseNodePowerLocks()
+        }
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Exception) {
@@ -990,11 +1191,18 @@ class RigmeshNodeService : Service() {
     }
 
     override fun onDestroy() {
-        if (activeInstance === this) {
-            activeInstance = null
+        synchronized(keepAwakeLock) {
+            serviceDestroyed = true
         }
-        shutdownAll("Host service stopped.")
-        super.onDestroy()
+        try {
+            if (activeInstance === this) {
+                activeInstance = null
+            }
+            shutdownAll("Host service stopped.")
+        } finally {
+            releaseNodePowerLocks(clearInstance = true)
+            super.onDestroy()
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

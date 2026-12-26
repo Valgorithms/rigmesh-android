@@ -108,7 +108,7 @@ class RigmeshHostStreamService : Service() {
             mediaProjection = projection
 
             val locks = powerLocks ?: HostPowerLocks.fromContext(applicationContext).also { powerLocks = it }
-            powerLockState = locks.acquire()
+            powerLockState = locks.acquire(keepScreenAwake = true)
 
             val metrics = resources.displayMetrics
             val (physW, physH) = realDisplaySize()
