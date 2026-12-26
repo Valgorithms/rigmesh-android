@@ -76,7 +76,7 @@ class RigmeshNodeService : Service() {
     private val trustLock = Any()
     private val udpLock = Any()
     private val keepAwakeLock = Any()
-    private var workerServer: AndroidWorkerServer? = null
+    @Volatile private var workerServer: AndroidWorkerServer? = null
     private var agentControlHandler: AndroidAgentControlHandler? = null
     private var workerLanBound: Boolean = false
     @Volatile private var workerEnabled: Boolean = false
@@ -88,6 +88,7 @@ class RigmeshNodeService : Service() {
     private var keepAwakeExpiryFuture: ScheduledFuture<*>? = null
     private var keepAwakeLeaseGen: Long = 0L
     @Volatile private var serviceDestroyed: Boolean = false
+    @Volatile private var shuttingDown: Boolean = false
     @Volatile private var unattendedControlActive: Boolean = false
     @Volatile private var discoveryPolicy: DiscoveryPolicy = DiscoveryPolicy.LAN_ALL
     @Volatile private var aiAutonomyTier: AiAutonomyTier = AiAutonomyTier.OFF
@@ -95,7 +96,7 @@ class RigmeshNodeService : Service() {
     @Volatile private var keepScreenAwakePref: Boolean = false
     @Volatile private var screenAwakeHeld: Boolean = false
     @Volatile private var remoteKeepAwakeUntilUnix: Long = 0L
-    private var lanResponder: LanPairingResponder? = null
+    @Volatile private var lanResponder: LanPairingResponder? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var pairingExpiryScheduler: ScheduledExecutorService? = null
     private var pairingExpiryFuture: ScheduledFuture<*>? = null
@@ -109,6 +110,17 @@ class RigmeshNodeService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val allowStart = synchronized(keepAwakeLock) {
+            if (serviceDestroyed) {
+                false
+            } else {
+                shuttingDown = false
+                true
+            }
+        }
+        if (!allowStart) {
+            return START_NOT_STICKY
+        }
         val store = PersistentNodeStore(filesDir)
         val initialPrefs = store.loadAppPrefs()
         discoveryPolicy = initialPrefs.discoveryPolicy
@@ -203,11 +215,16 @@ class RigmeshNodeService : Service() {
                 agentEmergencyStopped = prefs.agentEmergencyStopped
                 keepScreenAwakePref = prefs.keepScreenAwakeWhileHosting
                 syncAgentAccessibilityFlags(prefs)
+                var workerStartupError: String? = null
                 if (prefs.rememberedWorkerEnabled || prefs.aiAutonomyTier != AiAutonomyTier.OFF) {
                     workerEnabled = prefs.rememberedWorkerEnabled
                     isWorkerEnabled = prefs.rememberedWorkerEnabled
-                    ensureWorkerServer(store)
-                    ensureUpdateScheduler(store)
+                    try {
+                        ensureWorkerServer(store)
+                        ensureUpdateScheduler(store)
+                    } catch (t: Throwable) {
+                        workerStartupError = PrivacySanitizer.sanitizeString(t.message ?: "error")
+                    }
                 }
                 if (prefs.unattendedRemoteControl && !screenShareActive) {
                     ensureUnattendedUdpHost(store)
@@ -217,10 +234,20 @@ class RigmeshNodeService : Service() {
                     startHostForegroundNotification(buildNotificationText())
                     ensureDiscoveryResponder(store)
                     syncKeepScreenAwake()
-                    emitStatus("Restored saved host services (policy=${discoveryPolicy.wireValue}, ai=${aiAutonomyTier.wireValue}).")
+                    val statusMsg = if (workerStartupError != null) {
+                        "Restored host services with worker startup failure: $workerStartupError"
+                    } else {
+                        "Restored saved host services (policy=${discoveryPolicy.wireValue}, ai=${aiAutonomyTier.wireValue})."
+                    }
+                    emitStatus(statusMsg)
                     updateHostNotification()
                 } else {
-                    shutdownAll("No saved host services enabled.")
+                    val shutdownMsg = if (workerStartupError != null) {
+                        "Failed to restore worker listener: $workerStartupError"
+                    } else {
+                        "No saved host services enabled."
+                    }
+                    shutdownAll(shutdownMsg)
                     stopSelf()
                 }
                 return START_NOT_STICKY
@@ -233,8 +260,13 @@ class RigmeshNodeService : Service() {
                 agentEmergencyStopped = prefs.agentEmergencyStopped
                 keepScreenAwakePref = prefs.keepScreenAwakeWhileHosting
                 syncAgentAccessibilityFlags(prefs)
+                var workerStartupError: String? = null
                 if (prefs.aiAutonomyTier != AiAutonomyTier.OFF) {
-                    ensureWorkerServer(store)
+                    try {
+                        ensureWorkerServer(store)
+                    } catch (t: Throwable) {
+                        workerStartupError = PrivacySanitizer.sanitizeString(t.message ?: "error")
+                    }
                 }
                 if (prefs.unattendedRemoteControl && !screenShareActive) {
                     ensureUnattendedUdpHost(store)
@@ -246,10 +278,20 @@ class RigmeshNodeService : Service() {
                     startHostForegroundNotification(buildNotificationText())
                     ensureDiscoveryResponder(store)
                     syncKeepScreenAwake()
-                    emitStatus("Applied automation preferences (policy=${discoveryPolicy.wireValue}, ai=${aiAutonomyTier.wireValue}).")
+                    val statusMsg = if (workerStartupError != null) {
+                        "Applied automation preferences with worker startup failure: $workerStartupError"
+                    } else {
+                        "Applied automation preferences (policy=${discoveryPolicy.wireValue}, ai=${aiAutonomyTier.wireValue})."
+                    }
+                    emitStatus(statusMsg)
                     updateHostNotification()
                 } else {
-                    shutdownAll("Automation preferences applied; host service idle.")
+                    val shutdownMsg = if (workerStartupError != null) {
+                        "Worker startup failed while applying preferences: $workerStartupError"
+                    } else {
+                        "Automation preferences applied; host service idle."
+                    }
+                    shutdownAll(shutdownMsg)
                     stopSelf()
                 }
                 return START_NOT_STICKY
@@ -315,20 +357,32 @@ class RigmeshNodeService : Service() {
                 workerEnabled = true
                 isWorkerEnabled = true
                 startHostForegroundNotification(buildNotificationText())
-                ensureWorkerServer(store)
-                if (store.loadAppPrefs().unattendedRemoteControl && !screenShareActive) {
-                    ensureUnattendedUdpHost(store)
+                try {
+                    ensureWorkerServer(store)
+                    if (store.loadAppPrefs().unattendedRemoteControl && !screenShareActive) {
+                        ensureUnattendedUdpHost(store)
+                    }
+                    ensureDiscoveryResponder(store)
+                    ensureUpdateScheduler(store)
+                    syncKeepScreenAwake()
+                    val msg = if (workerLanBound) {
+                        "Worker listener active on port ${workerServer?.boundPort ?: DEFAULT_SERVICE_PORT} (discoverable on UDP :${lanResponder?.boundPort ?: 0})."
+                    } else {
+                        "Worker listener active on loopback until paired (discoverable on UDP :${lanResponder?.boundPort ?: 0})."
+                    }
+                    emitStatus(msg)
+                    updateHostNotification()
+                } catch (t: Throwable) {
+                    val err = PrivacySanitizer.sanitizeString(t.message ?: "error")
+                    if (!hasActiveHostListeners()) {
+                        shutdownAll("Failed to start host service: $err")
+                        stopSelf()
+                    } else {
+                        syncKeepScreenAwake()
+                        emitStatus("Host startup partial failure: $err")
+                        updateHostNotification()
+                    }
                 }
-                ensureDiscoveryResponder(store)
-                ensureUpdateScheduler(store)
-                syncKeepScreenAwake()
-                val msg = if (workerLanBound) {
-                    "Worker listener active on port ${workerServer?.boundPort ?: DEFAULT_SERVICE_PORT} (discoverable on UDP :${lanResponder?.boundPort ?: 0})."
-                } else {
-                    "Worker listener active on loopback until paired (discoverable on UDP :${lanResponder?.boundPort ?: 0})."
-                }
-                emitStatus(msg)
-                updateHostNotification()
                 return START_NOT_STICKY
             }
         }
@@ -349,9 +403,15 @@ class RigmeshNodeService : Service() {
             remoteKeepAwakeRemainingSec() > 0L
     }
 
+    private fun hasActiveHostListeners(): Boolean = shouldHoldNetworkPowerLocks(
+        workerServerRunning = workerServer != null,
+        lanResponderRunning = lanResponder?.isRunning == true,
+        unattendedUdpActive = unattendedControlActive,
+    )
+
     private fun syncKeepScreenAwake() {
         synchronized(keepAwakeLock) {
-            if (serviceDestroyed || !isRunning) {
+            if (serviceDestroyed || shuttingDown || !isRunning) {
                 keepAwakeExpiryFuture?.cancel(false)
                 keepAwakeExpiryFuture = null
                 remoteKeepAwakeUntilUnix = 0L
@@ -359,6 +419,7 @@ class RigmeshNodeService : Service() {
                     nodePowerLocks?.release()
                 } catch (_: Throwable) {
                 }
+                powerLockState = PowerLockState()
                 screenAwakeHeld = false
                 return
             }
@@ -374,25 +435,36 @@ class RigmeshNodeService : Service() {
                 keepAwakeExpiryFuture = null
                 remoteKeepAwakeUntilUnix = 0L
             }
-            val shouldHold = KeepAwakeLeasePolicy.shouldHoldScreenAwake(
+            val holdScreen = KeepAwakeLeasePolicy.shouldHoldScreenAwake(
                 prefEnabled = keepScreenAwakePref,
                 remoteLeaseRemainingSeconds = remaining,
                 emergencyStopped = agentEmergencyStopped,
                 anyHostServiceActive = isAnyHostServiceActive(),
             )
-            if (shouldHold) {
-                val locks = nodePowerLocks ?: HostPowerLocks.fromContext(
-                    context = applicationContext,
-                    tagPrefix = "rigmesh:node-host",
-                    includeWifiLock = false,
-                    includeScreenLock = true,
-                ).also { nodePowerLocks = it }
-                val st = locks.acquireScreenAndCpu()
+            val holdNetwork = hasActiveHostListeners()
+            if (holdNetwork || holdScreen) {
+                val locks = try {
+                    nodePowerLocks ?: HostPowerLocks.fromContext(
+                        context = applicationContext,
+                        tagPrefix = NODE_POWER_LOCK_TAG_PREFIX,
+                        includeWifiLock = true,
+                        includeScreenLock = true,
+                    ).also { nodePowerLocks = it }
+                } catch (_: Throwable) {
+                    null
+                }
+                val st = syncNodePowerLocks(
+                    locks = locks,
+                    holdNetworkLocks = holdNetwork,
+                    holdScreenAwake = holdScreen,
+                )
+                powerLockState = st
                 screenAwakeHeld = st.screenLockHeld
             } else {
                 try {
-                    nodePowerLocks?.release()
+                    powerLockState = nodePowerLocks?.release() ?: PowerLockState()
                 } catch (_: Throwable) {
+                    powerLockState = PowerLockState()
                 }
                 screenAwakeHeld = false
             }
@@ -485,8 +557,9 @@ class RigmeshNodeService : Service() {
             keepAwakeScheduler = null
             remoteKeepAwakeUntilUnix = 0L
             try {
-                nodePowerLocks?.release()
+                powerLockState = nodePowerLocks?.release() ?: PowerLockState()
             } catch (_: Throwable) {
+                powerLockState = PowerLockState()
             }
             if (clearInstance) {
                 nodePowerLocks = null
@@ -640,7 +713,7 @@ class RigmeshNodeService : Service() {
     }
 
     private fun ensureWorkerServer(store: PersistentNodeStore) {
-        if (workerServer != null) return
+        if (workerServer != null || synchronized(keepAwakeLock) { serviceDestroyed || shuttingDown }) return
         val identity = store.loadOrCreateIdentity()
         val trustStore = synchronized(trustLock) { store.loadTrustStore() }
         val agentHandler = ensureAgentControlHandler(store)
@@ -663,29 +736,46 @@ class RigmeshNodeService : Service() {
             wifiProvider = { AndroidHardwareDiscovery.isUnmeteredWifi(applicationContext) },
             agentFrameHandler = { frame, peerId -> agentHandler.handleFrame(frame, peerId) },
         )
-        if (trustStore.allPeers().any { !it.revoked }) {
+        val lanBound = if (trustStore.allPeers().any { !it.revoked }) {
             try {
                 server.start(bindAddress = "0.0.0.0", port = DEFAULT_SERVICE_PORT)
-                workerLanBound = true
+                true
             } catch (_: Exception) {
                 server.start(bindAddress = "0.0.0.0", port = 0)
-                workerLanBound = true
+                true
             }
         } else {
             server.start(bindAddress = "127.0.0.1", port = 0)
-            workerLanBound = false
+            false
         }
-        workerServer = server
+        val rejected = synchronized(keepAwakeLock) {
+            if (serviceDestroyed || shuttingDown) {
+                true
+            } else {
+                workerLanBound = lanBound
+                workerServer = server
+                false
+            }
+        }
+        if (rejected) {
+            try {
+                server.stop()
+            } catch (_: Exception) {
+            }
+            return
+        }
+        syncKeepScreenAwake()
     }
 
     private fun restartWorkerOnLanIfNeeded(store: PersistentNodeStore) {
-        if (!workerEnabled || workerLanBound) return
+        if (!workerEnabled || workerLanBound || synchronized(keepAwakeLock) { serviceDestroyed || shuttingDown }) return
         try {
             workerServer?.stop()
         } catch (_: Exception) {
         }
         workerServer = null
         workerLanBound = false
+        if (synchronized(keepAwakeLock) { serviceDestroyed || shuttingDown }) return
         try {
             ensureWorkerServer(store)
         } catch (_: Exception) {
@@ -745,10 +835,28 @@ class RigmeshNodeService : Service() {
             )
             try {
                 server.start(bindAddress = "0.0.0.0", port = RigmeshHostStreamService.HOST_UDP_PORT)
-                unattendedController = controller
-                unattendedUdpServer = server
-                unattendedControlActive = true
-                RigmeshInputAccessibilityService.remoteControlAllowed = true
+                val rejected = synchronized(keepAwakeLock) {
+                    if (serviceDestroyed || shuttingDown) {
+                        true
+                    } else {
+                        unattendedController = controller
+                        unattendedUdpServer = server
+                        unattendedControlActive = true
+                        RigmeshInputAccessibilityService.remoteControlAllowed = true
+                        false
+                    }
+                }
+                if (rejected) {
+                    try {
+                        controller.clearAll()
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        server.close()
+                    } catch (_: Exception) {
+                    }
+                    return
+                }
             } catch (e: Exception) {
                 try {
                     server.close()
@@ -760,6 +868,7 @@ class RigmeshNodeService : Service() {
                 emitStatus("Unattended UDP host bind failed: ${PrivacySanitizer.sanitizeString(e.message ?: "error")}")
             }
         }
+        syncKeepScreenAwake()
     }
 
     private fun stopUnattendedUdpHost(clearRemoteControlFlag: Boolean) {
@@ -779,6 +888,7 @@ class RigmeshNodeService : Service() {
                 RigmeshInputAccessibilityService.remoteControlAllowed = false
             }
         }
+        syncKeepScreenAwake()
     }
 
     private fun releaseUnattendedUdpHostSync() {
@@ -789,6 +899,7 @@ class RigmeshNodeService : Service() {
         val existing = lanResponder
         if (existing != null && existing.isRunning) {
             acquireMulticastLock()
+            syncKeepScreenAwake()
             return existing
         }
         val identity = store.loadOrCreateIdentity()
@@ -810,7 +921,23 @@ class RigmeshNodeService : Service() {
             } catch (_: Exception) {
                 responder.start(bindAddress = "0.0.0.0", port = 0)
             }
-            lanResponder = responder
+            val rejected = synchronized(keepAwakeLock) {
+                if (serviceDestroyed || shuttingDown) {
+                    true
+                } else {
+                    lanResponder = responder
+                    false
+                }
+            }
+            if (rejected) {
+                try {
+                    responder.close()
+                } catch (_: Exception) {
+                }
+                releaseMulticastLock()
+                return null
+            }
+            syncKeepScreenAwake()
             responder
         } catch (e: Exception) {
             try {
@@ -818,6 +945,7 @@ class RigmeshNodeService : Service() {
             } catch (_: Exception) {
             }
             releaseMulticastLock()
+            syncKeepScreenAwake()
             emitStatus("LAN discovery error: ${PrivacySanitizer.sanitizeString(e.message ?: "bind failed")}")
             null
         }
@@ -832,8 +960,13 @@ class RigmeshNodeService : Service() {
                 store.savePeerEndpoint(peer.peerId, endpoint)
             }
         }
+        if (synchronized(keepAwakeLock) { serviceDestroyed || shuttingDown }) {
+            return
+        }
         restartWorkerOnLanIfNeeded(store)
-        if (store.loadAppPrefs().unattendedRemoteControl && !screenShareActive) {
+        if (!synchronized(keepAwakeLock) { serviceDestroyed || shuttingDown } &&
+            store.loadAppPrefs().unattendedRemoteControl && !screenShareActive
+        ) {
             ensureUnattendedUdpHost(store)
         }
         syncKeepScreenAwake()
@@ -1157,6 +1290,7 @@ class RigmeshNodeService : Service() {
         }
         workerServer = null
         workerLanBound = false
+        syncKeepScreenAwake()
     }
 
     private fun stopDiscoveryResponder() {
@@ -1169,9 +1303,13 @@ class RigmeshNodeService : Service() {
         }
         lanResponder = null
         releaseMulticastLock()
+        syncKeepScreenAwake()
     }
 
     private fun shutdownAll(message: String) {
+        synchronized(keepAwakeLock) {
+            shuttingDown = true
+        }
         try {
             workerEnabled = false
             screenShareActive = false
@@ -1193,6 +1331,7 @@ class RigmeshNodeService : Service() {
     override fun onDestroy() {
         synchronized(keepAwakeLock) {
             serviceDestroyed = true
+            shuttingDown = true
         }
         try {
             if (activeInstance === this) {
@@ -1221,6 +1360,7 @@ class RigmeshNodeService : Service() {
         const val EXTRA_SCREEN_SHARE_ACTIVE = "screen_share_active"
         const val EXTRA_ENABLED = "enabled"
         const val DEFAULT_SERVICE_PORT = 45120
+        const val NODE_POWER_LOCK_TAG_PREFIX = "rigmesh:node-host"
         private const val HOST_CHANNEL_ID = "rigmesh_host_discovery"
         private const val HOST_NOTIFICATION_ID = 45123
         private const val UPDATE_CHANNEL_ID = "rigmesh_updates"
@@ -1229,9 +1369,33 @@ class RigmeshNodeService : Service() {
         @Volatile private var activeInstance: RigmeshNodeService? = null
         @Volatile var isRunning: Boolean = false
         @Volatile var isWorkerEnabled: Boolean = false
+        @Volatile var powerLockState: PowerLockState = PowerLockState()
         @Volatile var currentStatus: HostNodeStatus = HostNodeStatus()
         @Volatile var stateListener: ((HostNodeStatus) -> Unit)? = null
         @Volatile var onPeerPairedListener: ((String, String?) -> Unit)? = null
+
+        internal fun shouldHoldNetworkPowerLocks(
+            workerServerRunning: Boolean,
+            lanResponderRunning: Boolean,
+            unattendedUdpActive: Boolean,
+        ): Boolean = workerServerRunning || lanResponderRunning || unattendedUdpActive
+
+        internal fun syncNodePowerLocks(
+            locks: HostPowerLocks?,
+            holdNetworkLocks: Boolean,
+            holdScreenAwake: Boolean,
+        ): PowerLockState {
+            if (locks == null) return PowerLockState()
+            return try {
+                when {
+                    holdNetworkLocks -> locks.acquire(keepScreenAwake = holdScreenAwake)
+                    holdScreenAwake -> locks.acquireScreenAndCpu()
+                    else -> locks.release()
+                }
+            } catch (_: Throwable) {
+                PowerLockState()
+            }
+        }
 
         @Synchronized
         fun releaseUnattendedUdpHostForScreenShare() {

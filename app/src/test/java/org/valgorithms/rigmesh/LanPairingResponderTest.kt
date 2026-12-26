@@ -10,6 +10,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import org.valgorithms.rigmesh.security.DeviceIdentity
+import org.valgorithms.rigmesh.security.PairingManager
 import org.valgorithms.rigmesh.security.PersistentNodeStore
 import org.valgorithms.rigmesh.security.TrustStore
 import org.valgorithms.rigmesh.security.TrustedPeer
@@ -24,6 +25,26 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class LanPairingResponderTest {
+
+    @Test
+    fun defaultAndroidScopesIncludeKeyboardPointerAndGamepad() {
+        assertTrue(LanPairingClient.DEFAULT_ANDROID_SCOPES.contains("input_keyboard"))
+        assertTrue(LanPairingClient.DEFAULT_ANDROID_SCOPES.contains("input_pointer"))
+        assertTrue(LanPairingClient.DEFAULT_ANDROID_SCOPES.contains("input_gamepad"))
+        assertTrue(LanPairingCrypto.DEFAULT_HOST_SCOPES.contains("input_keyboard"))
+
+        val identity = DeviceIdentity.generate()
+        val offer = PairingManager.createPairingOffer(
+            identity = identity,
+            label = "android-phone",
+            scopes = LanPairingClient.DEFAULT_ANDROID_SCOPES,
+        )
+        val arr = offer.getJSONArray("scopes")
+        val offerScopes = (0 until arr.length()).map { arr.getString(it) }.toSet()
+        assertTrue(offerScopes.contains("input_keyboard"))
+        assertTrue(offerScopes.contains("input_pointer"))
+        assertTrue(offerScopes.contains("input_gamepad"))
+    }
 
     @Test
     fun generateAndFormatPinProduceSixDigits() {

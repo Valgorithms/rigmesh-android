@@ -1739,4 +1739,59 @@ class RigmeshAndroidTest {
         }
         assertNull(org.valgorithms.rigmesh.stream.ImaAdpcmDecoder.decodeStereoBlock(byteArrayOf(1, 2, 3)))
     }
+
+    @Test
+    fun acquireViewerInputLeaseFallsBackWhenHostRejectsKeyboardScope() {
+        val hostId = DeviceIdentity.generate()
+        val clientId = DeviceIdentity.generate()
+        val hostTrust = TrustStore().apply {
+            trust(TrustedPeer(clientId.peerId, clientId.publicKey, "phone", setOf("input_pointer", "input_gamepad")))
+        }
+        val clientTrust = TrustStore().apply {
+            trust(TrustedPeer(hostId.peerId, hostId.publicKey, "legacy-pc", setOf("input_pointer", "input_gamepad")))
+        }
+
+        val requestedScopes = mutableListOf<List<String>>()
+        val server = org.valgorithms.rigmesh.wan.AndroidUdpLoopbackServer(
+            identity = hostId,
+            trustStore = hostTrust,
+            handler = { frame, _ ->
+                if (frame.header.optString("op") == "peripheral_lease_acquire") {
+                    val arr = frame.header.getJSONArray("scopes")
+                    val scopes = (0 until arr.length()).map { arr.getString(it) }
+                    requestedScopes.add(scopes)
+                    if (scopes.contains("input_keyboard")) {
+                        Frame(org.json.JSONObject().put("ok", false).put("error", "unauthorized scope: input_keyboard"))
+                    } else {
+                        Frame(
+                            org.json.JSONObject()
+                                .put("ok", true)
+                                .put(
+                                    "lease",
+                                    org.json.JSONObject()
+                                        .put("lease_id", "lease_legacy_1")
+                                        .put("granted_scopes", org.json.JSONArray(scopes)),
+                                ),
+                        )
+                    }
+                } else {
+                    Frame(org.json.JSONObject().put("ok", false).put("error", "unexpected op"))
+                }
+            },
+        )
+        val port = server.start("127.0.0.1", 0)
+        try {
+            org.valgorithms.rigmesh.wan.AndroidUdpTransportClient("127.0.0.1", port, clientId, clientTrust).use { udp ->
+                udp.connect()
+                val peripherals = org.valgorithms.rigmesh.peripherals.PeripheralRemoteClient(udpClient = udp)
+                val lease = peripherals.acquireViewerInputLease()
+                assertEquals("lease_legacy_1", lease.getString("lease_id"))
+                assertEquals(2, requestedScopes.size)
+                assertEquals(listOf("input_pointer", "input_keyboard", "input_gamepad"), requestedScopes[0])
+                assertEquals(listOf("input_pointer", "input_gamepad"), requestedScopes[1])
+            }
+        } finally {
+            server.close()
+        }
+    }
 }

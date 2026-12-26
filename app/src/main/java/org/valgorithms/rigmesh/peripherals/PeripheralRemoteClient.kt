@@ -40,6 +40,26 @@ class PeripheralRemoteClient(
         return reply.header.optJSONObject("lease") ?: JSONObject()
     }
 
+    internal fun acquireViewerInputLease(
+        ttlSeconds: Int = 3600,
+        idleTimeoutSeconds: Int = 300,
+        requestFocusLock: Boolean = true,
+    ): JSONObject = try {
+        acquireLease(
+            scopes = DEFAULT_VIEWER_INPUT_SCOPES,
+            ttlSeconds = ttlSeconds,
+            idleTimeoutSeconds = idleTimeoutSeconds,
+            requestFocusLock = requestFocusLock,
+        )
+    } catch (_: SecurityException) {
+        acquireLease(
+            scopes = LEGACY_VIEWER_INPUT_SCOPES,
+            ttlSeconds = ttlSeconds,
+            idleTimeoutSeconds = idleTimeoutSeconds,
+            requestFocusLock = requestFocusLock,
+        )
+    }
+
     fun releaseLease(leaseId: String? = null): JSONObject {
         val header = JSONObject()
         if (!leaseId.isNullOrBlank()) {
@@ -105,5 +125,7 @@ class PeripheralRemoteClient(
     companion object {
         const val DEFAULT_BUTTON_UP_REDUNDANT_COPIES = 1
         const val DEFAULT_BUTTON_UP_SPACING_MS = 12L
+        val DEFAULT_VIEWER_INPUT_SCOPES: List<String> = listOf("input_pointer", "input_keyboard", "input_gamepad")
+        val LEGACY_VIEWER_INPUT_SCOPES: List<String> = listOf("input_pointer", "input_gamepad")
     }
 }

@@ -719,7 +719,7 @@ class MainActivity : AppCompatActivity() {
             val offer = PairingManager.createPairingOffer(
                 identity = identity,
                 label = "android-phone",
-                scopes = setOf("observe", "compute", "lifecycle", "stream_view", "input_pointer", "input_gamepad"),
+                scopes = LanPairingClient.DEFAULT_ANDROID_SCOPES,
             )
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("Rigmesh Pairing Offer", offer.toString()))
@@ -1052,7 +1052,7 @@ class MainActivity : AppCompatActivity() {
                                 } else {
                                     MediaFormat.MIMETYPE_VIDEO_AVC
                                 }
-                                peripherals.acquireLease(listOf("input_pointer", "input_gamepad"))
+                                peripherals.acquireViewerInputLease()
                                 val hidStatus = peripherals.status()
                                 val driver = hidStatus.optString("driver", "unknown")
                                 val isLive = driver == "native-hid-bridge"
