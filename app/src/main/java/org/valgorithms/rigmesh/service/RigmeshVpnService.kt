@@ -92,22 +92,44 @@ class RigmeshVpnService : VpnService() {
 
             Thread({
                 val buf = ByteArray(config.mtu)
+                var reason = "VPN uplink EOF"
                 try {
                     while (running.get()) {
-                        val n = tunIn.read(buf)
-                        if (n <= 0) break
+                        val n = try {
+                            tunIn.read(buf)
+                        } catch (e: java.io.IOException) {
+                            val em = e.message?.lowercase().orEmpty()
+                            if (em.contains("eagain") || em.contains("try again") || em.contains("interrupted")) {
+                                Thread.sleep(10L)
+                                continue
+                            }
+                            throw e
+                        }
+                        if (n == 0) {
+                            Thread.sleep(10L)
+                            continue
+                        }
+                        if (n < 0) {
+                            reason = "VPN uplink EOF (n=$n)"
+                            break
+                        }
                         val pkt = buf.copyOfRange(0, n)
                         stream.write(VpnPacketCodec.encode(pkt, config.mtu))
                         bytesTx.addAndGet(n.toLong())
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    val detail = PrivacySanitizer.sanitizeString(e.message ?: e.javaClass.simpleName)
+                    reason = "VPN uplink error: ${e.javaClass.simpleName}: $detail"
                 } finally {
-                    stopTunnel()
+                    if (running.get()) {
+                        stopTunnel(reason)
+                    }
                 }
             }, "rigmesh-vpn-uplink").apply { isDaemon = true; start() }
 
             Thread({
                 var carry = ByteArray(0)
+                var reason = "VPN downlink stopped"
                 try {
                     while (running.get()) {
                         when (val result = stream.readOrEof(1_000L)) {
@@ -124,22 +146,28 @@ class RigmeshVpnService : VpnService() {
                             NetworkTunnelClient.StreamReadResult.Eof -> break
                         }
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    val detail = PrivacySanitizer.sanitizeString(e.message ?: e.javaClass.simpleName)
+                    reason = "VPN downlink error: ${e.javaClass.simpleName}: $detail"
                 } finally {
-                    stopTunnel()
+                    if (running.get()) {
+                        stopTunnel(reason)
+                    }
                 }
             }, "rigmesh-vpn-downlink").apply { isDaemon = true; start() }
 
             true
         } catch (e: Exception) {
-            val detail = PrivacySanitizer.sanitizeString(e.message ?: "VPN start failed")
-            stopTunnel("VPN start failed: $detail")
+            val detail = PrivacySanitizer.sanitizeString(e.message ?: e.javaClass.simpleName)
+            stopTunnel("VPN start failed: ${e.javaClass.simpleName}: $detail")
             false
         }
     }
 
     fun stopTunnel(statusMessage: String = "VPN stopped.") {
-        running.set(false)
+        val wasRunning = running.getAndSet(false)
+        val tx = bytesTx.get()
+        val rx = bytesRx.get()
         activeExitPeerId = null
         try {
             activeStream?.close()
@@ -156,7 +184,11 @@ class RigmeshVpnService : VpnService() {
         } catch (_: Exception) {
         }
         tunFd = null
-        notifyState(statusMessage)
+        if (wasRunning || statusMessage != "VPN stopped.") {
+            notifyState("$statusMessage (tx=${tx}B, rx=${rx}B)")
+        } else {
+            notifyState(statusMessage)
+        }
     }
 
     fun currentState(): VpnBridgeState = VpnBridgeState(
