@@ -22,10 +22,10 @@ class FrameReassembler(
     private val buffers = LinkedHashMap<Long, BufferEntry>()
     private val evictedVideoFrameIds = LinkedHashSet<Long>()
     private val maxTrackedEvictions: Int = maxOf(DEFAULT_MAX_TRACKED_EVICTIONS, maxBufferedFrames * 4)
-    private var evictedFloorFrameId: Long = 0L
+    private var evictedFloorFrameId: Long = -1L
     private var completedVideoFramesCount: Long = 0L
     private var droppedVideoFramesCount: Long = 0L
-    private var lastCompletedVideoFrameId: Long = 0L
+    private var lastCompletedVideoFrameId: Long = -1L
     private var idrRecoveryNeeded: Boolean = false
 
     fun ingest(
@@ -39,7 +39,7 @@ class FrameReassembler(
         var entry = buffers[key]
         if (entry == null) {
             if (part.track == MediaTrack.VIDEO &&
-                ((lastCompletedVideoFrameId > 0L && part.frameId < lastCompletedVideoFrameId) ||
+                ((lastCompletedVideoFrameId >= 0L && part.frameId < lastCompletedVideoFrameId) ||
                     part.frameId <= evictedFloorFrameId ||
                     part.frameId in evictedVideoFrameIds)
             ) {
@@ -92,7 +92,7 @@ class FrameReassembler(
         if (entry.track == MediaTrack.VIDEO) {
             completedVideoFramesCount++
             val previousLast = lastCompletedVideoFrameId
-            if (previousLast > 0L && entry.frameId > previousLast + 1L) {
+            if (previousLast >= 0L && entry.frameId > previousLast + 1L) {
                 evictOlderVideoBuffers(entry.frameId, previousLast)
                 val gapStart = maxOf(previousLast, evictedFloorFrameId)
                 val uncountedRange = (entry.frameId - gapStart - 1L).coerceAtLeast(0L)
@@ -196,7 +196,7 @@ class FrameReassembler(
     private fun compactEvictedFrames() {
         val oldFloor = evictedFloorFrameId
         var base = maxOf(evictedFloorFrameId, lastCompletedVideoFrameId)
-        while (base > 0L && evictedVideoFrameIds.remove(base + 1L)) {
+        while (base >= 0L && evictedVideoFrameIds.remove(base + 1L)) {
             evictedFloorFrameId = base + 1L
             base = evictedFloorFrameId
         }
@@ -205,13 +205,13 @@ class FrameReassembler(
             evictedVideoFrameIds.remove(minId)
             base = maxOf(evictedFloorFrameId, lastCompletedVideoFrameId)
             if (minId > base) {
-                if (base > 0L) {
+                if (base >= 0L) {
                     droppedVideoFramesCount += (minId - base - 1L)
                 }
                 evictedFloorFrameId = minId
             }
             var next = maxOf(evictedFloorFrameId, lastCompletedVideoFrameId)
-            while (next > 0L && evictedVideoFrameIds.remove(next + 1L)) {
+            while (next >= 0L && evictedVideoFrameIds.remove(next + 1L)) {
                 evictedFloorFrameId = next + 1L
                 next = evictedFloorFrameId
             }
