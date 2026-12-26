@@ -694,5 +694,33 @@ class WanReliabilityAbrZoomPolicyTest {
             assertTrue(r.ingest(videoFrags(4, 100)[0]) != null)
             assertEquals(2L, r.droppedVideoFrames()) // frame 1 + frame 3
         }
+
+        // 8. Bounded eviction history: contiguous incomplete streak (2..200) keeps tracked set empty
+        run {
+            val r = FrameReassembler.forNetworkMode(isLan = true)
+            assertTrue(r.ingest(videoFrags(1, 100)[0]) != null)
+            for (fid in 2L..200L) {
+                assertEquals(null, r.ingest(videoFrags(fid, 1800)[0]))
+            }
+            assertEquals(0, r.trackedEvictionCount())
+            assertEquals(197L, r.droppedVideoFrames()) // 2..198 evicted (199, 200 still buffered)
+            assertEquals(null, r.ingest(videoFrags(50, 1800)[1])) // late frag rejected
+            assertEquals(197L, r.droppedVideoFrames())
+            assertTrue(r.ingest(videoFrags(201, 100)[0]) != null)
+            assertEquals(199L, r.droppedVideoFrames()) // 2..200 exact
+        }
+
+        // 9. Bounded eviction history: non-contiguous incomplete streak (even frames 2..200) caps set and preserves exact count
+        run {
+            val r = FrameReassembler.forNetworkMode(isLan = true)
+            assertTrue(r.ingest(videoFrags(1, 100)[0]) != null)
+            for (fid in 2L..200L step 2L) {
+                assertEquals(null, r.ingest(videoFrags(fid, 1800)[0]))
+                assertTrue(r.trackedEvictionCount() <= FrameReassembler.DEFAULT_MAX_TRACKED_EVICTIONS)
+            }
+            assertEquals(null, r.ingest(videoFrags(20, 1800)[1])) // late frag rejected behind promoted floor
+            assertTrue(r.ingest(videoFrags(201, 100)[0]) != null)
+            assertEquals(199L, r.droppedVideoFrames()) // 2..200 exact
+        }
     }
 }

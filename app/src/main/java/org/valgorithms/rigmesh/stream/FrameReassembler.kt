@@ -21,6 +21,8 @@ class FrameReassembler(
 
     private val buffers = LinkedHashMap<Long, BufferEntry>()
     private val evictedVideoFrameIds = LinkedHashSet<Long>()
+    private val maxTrackedEvictions: Int = maxOf(DEFAULT_MAX_TRACKED_EVICTIONS, maxBufferedFrames * 4)
+    private var evictedFloorFrameId: Long = 0L
     private var completedVideoFramesCount: Long = 0L
     private var droppedVideoFramesCount: Long = 0L
     private var lastCompletedVideoFrameId: Long = 0L
@@ -38,6 +40,7 @@ class FrameReassembler(
         if (entry == null) {
             if (part.track == MediaTrack.VIDEO &&
                 ((lastCompletedVideoFrameId > 0L && part.frameId < lastCompletedVideoFrameId) ||
+                    part.frameId <= evictedFloorFrameId ||
                     part.frameId in evictedVideoFrameIds)
             ) {
                 return null
@@ -51,6 +54,9 @@ class FrameReassembler(
             )
             buffers[key] = entry
             evictIfNeeded(part.track, part.frameId)
+            if (part.track == MediaTrack.VIDEO && part.frameId <= evictedFloorFrameId) {
+                return null
+            }
         }
 
         if (part.fragIndex < entry.frags.size) {
@@ -88,9 +94,10 @@ class FrameReassembler(
             val previousLast = lastCompletedVideoFrameId
             if (previousLast > 0L && entry.frameId > previousLast + 1L) {
                 evictOlderVideoBuffers(entry.frameId, previousLast)
-                val gapSize = entry.frameId - previousLast - 1L
-                val alreadyCounted = countAndPruneEvicted(afterFrameId = previousLast, upToFrameId = entry.frameId)
-                droppedVideoFramesCount += (gapSize - alreadyCounted).coerceAtLeast(0L)
+                val gapStart = maxOf(previousLast, evictedFloorFrameId)
+                val uncountedRange = (entry.frameId - gapStart - 1L).coerceAtLeast(0L)
+                val alreadyCounted = countAndPruneEvicted(afterFrameId = gapStart, upToFrameId = entry.frameId)
+                droppedVideoFramesCount += (uncountedRange - alreadyCounted).coerceAtLeast(0L)
                 idrRecoveryNeeded = true
             } else if (entry.frameId > previousLast) {
                 countAndPruneEvicted(afterFrameId = entry.frameId, upToFrameId = entry.frameId)
@@ -125,13 +132,17 @@ class FrameReassembler(
         return current
     }
 
+    internal fun trackedEvictionCount(): Int = evictedVideoFrameIds.size
+
     private fun evictIfNeeded(newTrack: MediaTrack, newFrameId: Long) {
+        var evictedAny = false
         while (buffers.size > maxBufferedFrames) {
             val first = buffers.entries.firstOrNull() ?: break
             val old = first.value
             buffers.remove(first.key)
             if (old.track == MediaTrack.VIDEO) {
-                recordEvictedVideoFrame(old.frameId)
+                recordEvictedVideoFrame(old.frameId, deferCompact = true)
+                evictedAny = true
             }
         }
         if (newTrack == MediaTrack.VIDEO) {
@@ -141,29 +152,78 @@ class FrameReassembler(
                 val entry = iter.next().value
                 if (entry.track == MediaTrack.VIDEO && entry.frameId + window <= newFrameId) {
                     iter.remove()
-                    recordEvictedVideoFrame(entry.frameId)
+                    recordEvictedVideoFrame(entry.frameId, deferCompact = true)
+                    evictedAny = true
                 }
             }
+        }
+        if (evictedAny) {
+            compactEvictedFrames()
         }
     }
 
     private fun evictOlderVideoBuffers(currentFrameId: Long, previousLastCompletedFrameId: Long) {
+        var evictedAny = false
         val iter = buffers.entries.iterator()
         while (iter.hasNext()) {
             val entry = iter.next().value
             if (entry.track == MediaTrack.VIDEO && entry.frameId < currentFrameId) {
                 iter.remove()
                 if (entry.frameId <= previousLastCompletedFrameId) {
-                    recordEvictedVideoFrame(entry.frameId)
+                    recordEvictedVideoFrame(entry.frameId, deferCompact = true)
+                    evictedAny = true
                 }
+            }
+        }
+        if (evictedAny) {
+            compactEvictedFrames()
+        }
+    }
+
+    private fun recordEvictedVideoFrame(frameId: Long, deferCompact: Boolean = false) {
+        if (frameId <= evictedFloorFrameId) {
+            return
+        }
+        if (evictedVideoFrameIds.add(frameId)) {
+            droppedVideoFramesCount++
+            idrRecoveryNeeded = true
+            if (!deferCompact) {
+                compactEvictedFrames()
             }
         }
     }
 
-    private fun recordEvictedVideoFrame(frameId: Long) {
-        if (evictedVideoFrameIds.add(frameId)) {
-            droppedVideoFramesCount++
-            idrRecoveryNeeded = true
+    private fun compactEvictedFrames() {
+        val oldFloor = evictedFloorFrameId
+        var base = maxOf(evictedFloorFrameId, lastCompletedVideoFrameId)
+        while (base > 0L && evictedVideoFrameIds.remove(base + 1L)) {
+            evictedFloorFrameId = base + 1L
+            base = evictedFloorFrameId
+        }
+        while (evictedVideoFrameIds.size > maxTrackedEvictions) {
+            val minId = evictedVideoFrameIds.minOrNull() ?: break
+            evictedVideoFrameIds.remove(minId)
+            base = maxOf(evictedFloorFrameId, lastCompletedVideoFrameId)
+            if (minId > base) {
+                if (base > 0L) {
+                    droppedVideoFramesCount += (minId - base - 1L)
+                }
+                evictedFloorFrameId = minId
+            }
+            var next = maxOf(evictedFloorFrameId, lastCompletedVideoFrameId)
+            while (next > 0L && evictedVideoFrameIds.remove(next + 1L)) {
+                evictedFloorFrameId = next + 1L
+                next = evictedFloorFrameId
+            }
+        }
+        if (evictedFloorFrameId > oldFloor) {
+            val iter = buffers.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next().value
+                if (entry.track == MediaTrack.VIDEO && entry.frameId <= evictedFloorFrameId) {
+                    iter.remove()
+                }
+            }
         }
     }
 
@@ -184,6 +244,7 @@ class FrameReassembler(
 
     companion object {
         const val DEFAULT_MAX_BUFFERED_FRAMES = 8
+        const val DEFAULT_MAX_TRACKED_EVICTIONS = 64
         const val LAN_EVICTION_WINDOW_FRAMES = 2
         const val WAN_MAX_BUFFERED_FRAMES = 16
         const val WAN_EVICTION_WINDOW_FRAMES = 6

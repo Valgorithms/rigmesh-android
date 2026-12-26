@@ -646,14 +646,17 @@ class AndroidUdpLoopbackServer(
             sessions.remove(tokenKey)
             return
         }
+        val prevRecvSeq = entry.session.recvSeq()
         val ciphertext = body.copyOfRange(16, body.size)
         val plaintext = try {
             entry.session.decrypt(ciphertext)
         } catch (_: Exception) {
             return
         }
-        entry.peerAddr = peerAddr
-        entry.peerPort = peerPort
+        if (entry.session.recvSeq() > prevRecvSeq) {
+            entry.peerAddr = peerAddr
+            entry.peerPort = peerPort
+        }
 
         if (type == AndroidUdpTransportClient.PKT_DATAGRAM) {
             datagramHandler?.invoke(plaintext, entry.session.remotePeerId)
