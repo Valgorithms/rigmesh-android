@@ -111,6 +111,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var activeProxyTunnelClient: NetworkTunnelClient? = null
     @Volatile private var activeSocksServer: LocalSocks5Server? = null
     @Volatile private var pendingVpnStart: Triple<String, Int, Boolean>? = null
+    private val vpnStatusHistory = ArrayDeque<String>()
     @Volatile private var activePeripheralClient: PeripheralRemoteClient? = null
     @Volatile private var activeStreamClient: StreamReceiverClient? = null
     @Volatile private var activeStreamSessionId: String? = null
@@ -992,7 +993,16 @@ class MainActivity : AppCompatActivity() {
         RigmeshVpnService.onStateChanged = { _, message ->
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) {
-                    refreshNetworkUi(PrivacySanitizer.sanitizeString(message))
+                    val clean = PrivacySanitizer.sanitizeString(message)
+                    synchronized(vpnStatusHistory) {
+                        if (vpnStatusHistory.lastOrNull() != clean) {
+                            vpnStatusHistory.addLast(clean)
+                            while (vpnStatusHistory.size > 4) {
+                                vpnStatusHistory.removeFirst()
+                            }
+                        }
+                    }
+                    refreshNetworkUi(synchronized(vpnStatusHistory) { vpnStatusHistory.joinToString("\n") })
                 }
             }
         }
@@ -2043,6 +2053,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startRigmeshVpnService(host: String, port: Int, useTls: Boolean) {
+        synchronized(vpnStatusHistory) {
+            vpnStatusHistory.clear()
+        }
         val intent = Intent(this, RigmeshVpnService::class.java).apply {
             action = RigmeshVpnService.ACTION_START
             putExtra(RigmeshVpnService.EXTRA_HOST, host)
@@ -2083,6 +2096,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val socksRunning = activeSocksServer != null
+        val socksConnected = activeProxyTunnelClient?.isConnected() == true
         val vpnRunning = RigmeshVpnService.activeInstance?.currentState()?.running == true
         btnToggleSocksProxy.text = getString(
             if (socksRunning) R.string.net_btn_socks_stop else R.string.net_btn_socks_start,
@@ -2091,7 +2105,12 @@ class MainActivity : AppCompatActivity() {
             if (vpnRunning) R.string.net_btn_vpn_stop else R.string.net_btn_vpn_start,
         )
         if (statusOverride != null) {
-            tvNetStatus.text = statusOverride
+            val suffix = if (socksRunning && !socksConnected) {
+                "\n(Note: SOCKS5 tunnel dropped — tap Stop then Start to reconnect.)"
+            } else {
+                ""
+            }
+            tvNetStatus.text = statusOverride + suffix
         }
     }
 
