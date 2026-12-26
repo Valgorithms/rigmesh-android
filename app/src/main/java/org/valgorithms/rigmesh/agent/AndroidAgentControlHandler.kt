@@ -8,6 +8,7 @@ import org.valgorithms.rigmesh.security.AiAutonomyTier
 import org.valgorithms.rigmesh.security.AndroidAppPrefs
 import org.valgorithms.rigmesh.security.PersistentNodeStore
 import org.valgorithms.rigmesh.security.TrustStore
+import org.valgorithms.rigmesh.service.KeepAwakeLeasePolicy
 import java.io.File
 import java.net.URI
 import java.nio.charset.StandardCharsets
@@ -47,6 +48,19 @@ class AndroidAgentControlHandler(
     private val openUrlProvider: (String) -> Boolean = { false },
     private val accessibilityReadyProvider: () -> Boolean = { false },
     private val onEmergencyStopChanged: (Boolean) -> Unit = {},
+    private val keepAwakeStatusProvider: () -> JSONObject = {
+        JSONObject()
+            .put("active", false)
+            .put("pref_enabled", false)
+            .put("lease_remaining_sec", 0L)
+    },
+    private val keepAwakeControlProvider: (Boolean, Int) -> JSONObject = { enabled, durationSec ->
+        JSONObject()
+            .put("ok", true)
+            .put("keep_awake_active", enabled)
+            .put("duration_seconds", if (enabled) durationSec else 0)
+            .put("provenance", "measured")
+    },
 ) {
     private val workspaceRoot: File = File(baseDir, "agent-workspace")
 
@@ -125,6 +139,7 @@ class AndroidAgentControlHandler(
             .put("accessibility_ready", accessibilityReadyProvider())
             .put("ui_tree_enabled", prefs.agentUiTreeEnabled)
             .put("allow_clipboard", prefs.agentAllowClipboard)
+            .put("keep_awake", keepAwakeStatusProvider())
             .put(
                 "supports",
                 JSONObject()
@@ -132,6 +147,7 @@ class AndroidAgentControlHandler(
                     .put("ui_tree", prefs.agentUiTreeEnabled)
                     .put("input_hid", true)
                     .put("clipboard", prefs.agentAllowClipboard)
+                    .put("keep_awake", true)
                     .put("windows", false)
                     .put("apps", true)
                     .put("files", true)
@@ -319,6 +335,13 @@ class AndroidAgentControlHandler(
                 .put("url", url)
                 .apply { if (!ok) put("agent_error", "Failed to open URL.") }
                 .put("provenance", "measured")
+        }
+
+        "agent_keep_awake" -> {
+            val enabled = if (args.has("enabled")) args.optBoolean("enabled", true) else true
+            val requested = args.optLong("duration_seconds", KeepAwakeLeasePolicy.DEFAULT_LEASE_SECONDS.toLong())
+            val clamped = if (enabled) KeepAwakeLeasePolicy.clampLeaseSeconds(requested) else 0
+            keepAwakeControlProvider(enabled, clamped)
         }
 
         "agent_file_list" -> fileList(args.optString("path", ""))

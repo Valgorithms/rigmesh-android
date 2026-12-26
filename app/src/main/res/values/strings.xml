@@ -41,4 +41,5 @@
     <string name="net_btn_lan_forward_check">Check LAN Forward Route</string>
     <string name="net_btn_lan_forward_start">Start Local LAN Forward (:10809)</string>
     <string name="net_btn_lan_forward_stop">Stop Local LAN Forward</string>
+    <string name="automation_keep_screen_awake">Keep screen awake while hosting (prevent sleep/lock)</string>
 </resources>

@@ -125,4 +125,62 @@ class HostPowerLocksTest {
         assertEquals(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, HostPowerLocks.preferredWifiLockMode(34))
         assertEquals(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, HostPowerLocks.preferredWifiLockMode(35))
     }
+
+    @Test
+    fun acquiresAndReleasesScreenLockAlongsideWakeAndWifiLocks() {
+        val wake = FakeLockHandle()
+        val wifi = FakeLockHandle()
+        val screen = FakeLockHandle()
+        val locks = HostPowerLocks(wakeLock = wake, wifiLock = wifi, screenLock = screen)
+
+        val noScreen = locks.acquire(keepScreenAwake = false)
+        assertTrue(noScreen.allHeld)
+        assertFalse(noScreen.screenLockHeld)
+        assertFalse(noScreen.allWithScreenHeld)
+        assertEquals("Wake+WiFi lock", noScreen.summaryLabel())
+        assertEquals(0, screen.acquireCalls)
+
+        val withScreen = locks.acquire(keepScreenAwake = true)
+        assertTrue(withScreen.allWithScreenHeld)
+        assertEquals("Wake+WiFi+Screen lock", withScreen.summaryLabel())
+        assertEquals(1, screen.acquireCalls)
+
+        // Switching keepScreenAwake back to false releases only the screen lock.
+        val screenReleased = locks.acquire(keepScreenAwake = false)
+        assertTrue(screenReleased.allHeld)
+        assertFalse(screenReleased.screenLockHeld)
+        assertEquals(1, screen.releaseCalls)
+
+        val screenAndCpu = locks.acquireScreenAndCpu()
+        assertTrue(screenAndCpu.wakeLockHeld)
+        assertTrue(screenAndCpu.screenLockHeld)
+        assertEquals(2, screen.acquireCalls)
+
+        val afterScreenOnlyRelease = locks.releaseScreenOnly()
+        assertFalse(afterScreenOnlyRelease.screenLockHeld)
+        assertTrue(afterScreenOnlyRelease.wakeLockHeld)
+
+        val allReleased = locks.release()
+        assertFalse(allReleased.anyHeld)
+        assertEquals("no power lock", allReleased.summaryLabel())
+    }
+
+    @Test
+    fun keepAwakeLeasePolicyClampsDurationsAndHonorsEmergencyStop() {
+        assertEquals(KeepAwakeLeasePolicy.MIN_LEASE_SECONDS, KeepAwakeLeasePolicy.clampLeaseSeconds(0))
+        assertEquals(KeepAwakeLeasePolicy.MIN_LEASE_SECONDS, KeepAwakeLeasePolicy.clampLeaseSeconds(-50))
+        assertEquals(300, KeepAwakeLeasePolicy.clampLeaseSeconds(300))
+        assertEquals(KeepAwakeLeasePolicy.MAX_LEASE_SECONDS, KeepAwakeLeasePolicy.clampLeaseSeconds(99_999))
+        assertEquals(KeepAwakeLeasePolicy.MAX_LEASE_SECONDS, KeepAwakeLeasePolicy.clampLeaseSeconds(4_294_967_296L))
+
+        // Preference alone holds only when at least one host service is active.
+        assertFalse(KeepAwakeLeasePolicy.shouldHoldScreenAwake(prefEnabled = true, remoteLeaseRemainingSeconds = 0L, emergencyStopped = false, anyHostServiceActive = false))
+        assertTrue(KeepAwakeLeasePolicy.shouldHoldScreenAwake(prefEnabled = true, remoteLeaseRemainingSeconds = 0L, emergencyStopped = false, anyHostServiceActive = true))
+
+        // Active remote lease holds even when pref is false.
+        assertTrue(KeepAwakeLeasePolicy.shouldHoldScreenAwake(prefEnabled = false, remoteLeaseRemainingSeconds = 120L, emergencyStopped = false, anyHostServiceActive = false))
+
+        // Emergency stop always blocks keep-awake.
+        assertFalse(KeepAwakeLeasePolicy.shouldHoldScreenAwake(prefEnabled = true, remoteLeaseRemainingSeconds = 600L, emergencyStopped = true, anyHostServiceActive = true))
+    }
 }

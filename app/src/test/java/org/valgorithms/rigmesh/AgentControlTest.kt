@@ -81,9 +81,13 @@ class AgentControlTest {
         // Legacy owner scopes satisfy storage/control compatibility.
         assertTrue(AgentPolicy.authorize(ownerPeer, "agent_file_write", AiAutonomyTier.OPERATOR, false).allowed)
         assertTrue(AgentPolicy.authorize(ownerPeer, "agent_launch_app", AiAutonomyTier.OPERATOR, false).allowed)
+        assertTrue(AgentPolicy.authorize(ownerPeer, "agent_keep_awake", AiAutonomyTier.OPERATOR, false).allowed)
+        assertFalse(AgentPolicy.authorize(ownerPeer, "agent_keep_awake", AiAutonomyTier.OBSERVE, false).allowed)
+        assertFalse(AgentPolicy.authorize(ownerPeer, "agent_keep_awake", AiAutonomyTier.FULL, true).allowed)
         // Observer-only peer is denied operator ops even at FULL tier.
         assertFalse(AgentPolicy.authorize(obsPeer, "agent_file_write", AiAutonomyTier.FULL, false).allowed)
         assertFalse(AgentPolicy.authorize(obsPeer, "agent_click", AiAutonomyTier.FULL, false).allowed)
+        assertFalse(AgentPolicy.authorize(obsPeer, "agent_keep_awake", AiAutonomyTier.FULL, false).allowed)
 
         // Opt-in gates for UI tree and clipboard.
         assertFalse(AgentPolicy.authorize(ownerPeer, "agent_ui_tree", AiAutonomyTier.OPERATOR, false, uiTreeEnabled = false).allowed)
@@ -151,6 +155,7 @@ class AgentControlTest {
             var lastNav: String? = null
             var lastUrl: String? = null
             var estopState = false
+            var lastKeepAwake: Pair<Boolean, Int>? = null
             val fakeJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
 
             val handler = AndroidAgentControlHandler(
@@ -189,6 +194,20 @@ class AgentControlTest {
                     true
                 },
                 onEmergencyStopChanged = { estopState = it },
+                keepAwakeStatusProvider = {
+                    JSONObject()
+                        .put("active", lastKeepAwake?.first == true)
+                        .put("pref_enabled", false)
+                        .put("lease_remaining_sec", (lastKeepAwake?.second ?: 0).toLong())
+                },
+                keepAwakeControlProvider = { enabled, durationSec ->
+                    lastKeepAwake = enabled to durationSec
+                    JSONObject()
+                        .put("ok", true)
+                        .put("keep_awake_active", enabled)
+                        .put("duration_seconds", durationSec)
+                        .put("provenance", "measured")
+                },
             )
 
             // File jail CRUD + traversal rejection.
@@ -216,6 +235,29 @@ class AgentControlTest {
             assertTrue(handler.handleFrame(Frame(JSONObject().put("op", "agent_open_url").put("args", JSONObject().put("url", "https://example.com"))), ctrlId.peerId).header.getBoolean("ok"))
             assertEquals("https://example.com", lastUrl)
             assertFalse(handler.handleFrame(Frame(JSONObject().put("op", "agent_open_url").put("args", JSONObject().put("url", "file:///etc/passwd"))), ctrlId.peerId).header.getBoolean("ok"))
+
+            // Bounded remote keep-awake control + agent_info reporting.
+            val kaEnable = handler.handleFrame(
+                Frame(JSONObject().put("op", "agent_keep_awake").put("args", JSONObject().put("enabled", true).put("duration_seconds", 99_999))),
+                ctrlId.peerId,
+            )
+            assertTrue(kaEnable.header.getBoolean("ok"))
+            assertTrue(kaEnable.header.getBoolean("keep_awake_active"))
+            assertEquals(1_800, kaEnable.header.getInt("duration_seconds"))
+            assertEquals(true to 1_800, lastKeepAwake)
+
+            val infoWithKa = handler.handleFrame(Frame(JSONObject().put("op", "agent_info")), ctrlId.peerId)
+            assertTrue(infoWithKa.header.getJSONObject("supports").getBoolean("keep_awake"))
+            assertTrue(infoWithKa.header.getJSONObject("keep_awake").getBoolean("active"))
+
+            val kaDisable = handler.handleFrame(
+                Frame(JSONObject().put("op", "agent_keep_awake").put("args", JSONObject().put("enabled", false))),
+                ctrlId.peerId,
+            )
+            assertTrue(kaDisable.header.getBoolean("ok"))
+            assertFalse(kaDisable.header.getBoolean("keep_awake_active"))
+            assertEquals(0, kaDisable.header.getInt("duration_seconds"))
+            assertEquals(false to 0, lastKeepAwake)
 
             // E-Stop overrides even at tier OFF and blocks subsequent calls using agent_error.
             store.updateAppPrefs { it.copy(aiAutonomyTier = AiAutonomyTier.OFF) }
