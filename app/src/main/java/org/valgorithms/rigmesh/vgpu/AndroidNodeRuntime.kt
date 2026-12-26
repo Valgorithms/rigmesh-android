@@ -45,6 +45,7 @@ class AndroidWorkerServer(
     private val updateTriggerHandler: (() -> JSONObject)? = null,
     private val telemetryProvider: AndroidTelemetryProvider? = null,
     private val wifiProvider: (() -> Boolean)? = null,
+    private val agentFrameHandler: ((Frame, String) -> Frame)? = null,
 ) {
     private val shadowResources = ConcurrentHashMap<String, ByteArray>()
     private var serverSocket: ServerSocket? = null
@@ -120,7 +121,7 @@ class AndroidWorkerServer(
                         }
                         val plainWire = session.decrypt(frame.payload)
                         val inner = codec.decodeSingle(plainWire)
-                        val reply = dispatch(inner)
+                        val reply = dispatch(inner, session.remotePeerId)
                         val encrypted = session.encrypt(codec.encode(reply))
                         output.write(codec.encode(Frame(JSONObject().put("op", "aead"), encrypted)))
                         output.flush()
@@ -132,8 +133,12 @@ class AndroidWorkerServer(
         }
     }
 
-    private fun dispatch(inner: Frame): Frame {
+    private fun dispatch(inner: Frame, remotePeerId: String): Frame {
         val op = inner.header.optString("op")
+        if (op.startsWith("agent_")) {
+            return agentFrameHandler?.invoke(inner, remotePeerId)
+                ?: Frame(JSONObject().put("ok", false).put("agent_error", "Agent control handler is not configured."))
+        }
         return when (op) {
             "ping" -> Frame(JSONObject().put("ok", true).put("pong", true))
             "inventory" -> Frame(JSONObject().put("ok", true).put("inventory", inventoryProvider()))

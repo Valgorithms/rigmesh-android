@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
+import org.valgorithms.rigmesh.security.AiAutonomyTier
 import org.valgorithms.rigmesh.security.PersistentNodeStore
 
 /**
@@ -20,7 +21,10 @@ class RigmeshBootReceiver : BroadcastReceiver() {
         } catch (_: Throwable) {
             return
         }
-        if (!prefs.startHostOnBoot || (!prefs.rememberedWorkerEnabled && !prefs.unattendedRemoteControl)) {
+        if (
+            !prefs.startHostOnBoot ||
+            (!prefs.rememberedWorkerEnabled && !prefs.unattendedRemoteControl && prefs.aiAutonomyTier == AiAutonomyTier.OFF)
+        ) {
             return
         }
         try {
