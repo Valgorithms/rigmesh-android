@@ -66,6 +66,7 @@ import org.valgorithms.rigmesh.peripherals.PeripheralRemoteClient
 import org.valgorithms.rigmesh.peripherals.TouchGamepadMapper
 import org.valgorithms.rigmesh.policy.MobileSharePolicy
 import org.valgorithms.rigmesh.protocol.PrivacySanitizer
+import org.valgorithms.rigmesh.security.AiAutonomyTier
 import org.valgorithms.rigmesh.security.AndroidAppPrefs
 import org.valgorithms.rigmesh.security.DeviceIdentity
 import org.valgorithms.rigmesh.security.DiscoveryPolicy
@@ -201,6 +202,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var swUnattendedControl: SwitchMaterial
     private lateinit var swStartHostOnBoot: SwitchMaterial
     private lateinit var tvAutomationStatus: TextView
+    private lateinit var tvAiAutonomyValue: TextView
+    private lateinit var btnAiAutonomyTier: Button
+    private lateinit var swAgentUiTree: SwitchMaterial
+    private lateinit var swAgentClipboard: SwitchMaterial
+    private lateinit var btnAgentEstop: Button
+    private lateinit var tvAgentControlStatus: TextView
     private val mainHandler = Handler(Looper.getMainLooper())
     private val autoReconnectBackoff = AutoReconnectBackoff()
     @Volatile private var manualDisconnect: Boolean = false
@@ -323,6 +330,12 @@ class MainActivity : AppCompatActivity() {
         swUnattendedControl = findViewById(R.id.swUnattendedControl)
         swStartHostOnBoot = findViewById(R.id.swStartHostOnBoot)
         tvAutomationStatus = findViewById(R.id.tvAutomationStatus)
+        tvAiAutonomyValue = findViewById(R.id.tvAiAutonomyValue)
+        btnAiAutonomyTier = findViewById(R.id.btnAiAutonomyTier)
+        swAgentUiTree = findViewById(R.id.swAgentUiTree)
+        swAgentClipboard = findViewById(R.id.swAgentClipboard)
+        btnAgentEstop = findViewById(R.id.btnAgentEstop)
+        tvAgentControlStatus = findViewById(R.id.tvAgentControlStatus)
         val btnUpdate = findViewById<Button>(R.id.btnCheckUpdate)
 
         val baseScrollPadLeft = mainScrollView.paddingLeft
@@ -509,6 +522,69 @@ class MainActivity : AppCompatActivity() {
         swStartHostOnBoot.setOnCheckedChangeListener { _, isChecked ->
             if (restoringAutomationUi) return@setOnCheckedChangeListener
             store.updateAppPrefs { it.copy(startHostOnBoot = isChecked) }
+            refreshAutomationUi(store, RigmeshNodeService.currentStatus)
+        }
+
+        btnAiAutonomyTier.setOnClickListener {
+            val tiers = arrayOf(
+                AiAutonomyTier.OFF,
+                AiAutonomyTier.OBSERVE,
+                AiAutonomyTier.OPERATOR,
+                AiAutonomyTier.FULL,
+            )
+            val labels = arrayOf(
+                "Off (disabled; E-Stop allowed)",
+                "Observe (read-only screen, UI tree, files)",
+                "Operator (tap/drag/type/nav, apps, files)",
+                "Full (all operator capabilities)",
+            )
+            val currentIdx = tiers.indexOf(store.loadAppPrefs().aiAutonomyTier).coerceAtLeast(0)
+            AlertDialog.Builder(this)
+                .setTitle("AI Autonomy Tier")
+                .setSingleChoiceItems(labels, currentIdx) { dialog, which ->
+                    val chosen = tiers[which]
+                    store.updateAppPrefs { it.copy(aiAutonomyTier = chosen) }
+                    applyAgentPrefsToService(chosen != AiAutonomyTier.OFF)
+                    if (chosen != AiAutonomyTier.OFF && !RigmeshInputAccessibilityService.isEnabled) {
+                        Toast.makeText(
+                            this,
+                            "Enable Rigmesh in Accessibility Settings for screenshots, UI tree, and touch control.",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                    refreshAutomationUi(store, RigmeshNodeService.currentStatus)
+                    dialog.dismiss()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+
+        swAgentUiTree.setOnCheckedChangeListener { _, isChecked ->
+            if (restoringAutomationUi) return@setOnCheckedChangeListener
+            store.updateAppPrefs { it.copy(agentUiTreeEnabled = isChecked) }
+            applyAgentPrefsToService(startIfNeeded = false)
+            refreshAutomationUi(store, RigmeshNodeService.currentStatus)
+        }
+
+        swAgentClipboard.setOnCheckedChangeListener { _, isChecked ->
+            if (restoringAutomationUi) return@setOnCheckedChangeListener
+            store.updateAppPrefs { it.copy(agentAllowClipboard = isChecked) }
+            applyAgentPrefsToService(startIfNeeded = false)
+            refreshAutomationUi(store, RigmeshNodeService.currentStatus)
+        }
+
+        btnAgentEstop.setOnClickListener {
+            val nextStopped = !store.loadAppPrefs().agentEmergencyStopped
+            store.updateAppPrefs { it.copy(agentEmergencyStopped = nextStopped) }
+            if (RigmeshNodeService.isRunning) {
+                try {
+                    startService(Intent(this, RigmeshNodeService::class.java).apply {
+                        action = RigmeshNodeService.ACTION_TOGGLE_AGENT_ESTOP
+                        putExtra(RigmeshNodeService.EXTRA_ENABLED, nextStopped)
+                    })
+                } catch (_: Exception) {
+                }
+            }
             refreshAutomationUi(store, RigmeshNodeService.currentStatus)
         }
 
@@ -2928,8 +3004,43 @@ class MainActivity : AppCompatActivity() {
                     "Unattended touch host OFF"
             }
             tvAutomationStatus.text = "$unattendedText • On stock Android, screen video sharing still requires a one-time MediaProjection prompt per capture session."
+
+            if (::tvAiAutonomyValue.isInitialized) {
+                val tierLabel = when (prefs.aiAutonomyTier) {
+                    AiAutonomyTier.OFF -> "Off (Emergency Stop always allowed)"
+                    AiAutonomyTier.OBSERVE -> "Observe (read-only screen, UI tree, files)"
+                    AiAutonomyTier.OPERATOR -> "Operator (tap/drag/type/nav, apps, files)"
+                    AiAutonomyTier.FULL -> "Full (all operator capabilities)"
+                }
+                tvAiAutonomyValue.text = "AI autonomy tier: $tierLabel"
+                swAgentUiTree.isChecked = prefs.agentUiTreeEnabled
+                swAgentClipboard.isChecked = prefs.agentAllowClipboard
+                btnAgentEstop.text = if (prefs.agentEmergencyStopped) {
+                    "Resume AI (Clear Emergency Stop)"
+                } else {
+                    "Pause AI (Emergency Stop)"
+                }
+                val a11yText = if (RigmeshInputAccessibilityService.isEnabled) "Accessibility READY" else "Accessibility OFF"
+                val stopText = if (prefs.agentEmergencyStopped) " • EMERGENCY STOPPED" else ""
+                val svcText = if (prefs.aiAutonomyTier != AiAutonomyTier.OFF) "TCP :${if (status.workerPort > 0) status.workerPort else RigmeshNodeService.DEFAULT_SERVICE_PORT}" else "idle"
+                tvAgentControlStatus.text = "AI ${prefs.aiAutonomyTier.wireValue.uppercase()} ($svcText) • $a11yText$stopText • API 30+ Accessibility screenshots require Observe+."
+            }
         } finally {
             restoringAutomationUi = prevRestoring
+        }
+    }
+
+    private fun applyAgentPrefsToService(startIfNeeded: Boolean) {
+        if (RigmeshNodeService.isRunning || startIfNeeded) {
+            try {
+                ContextCompat.startForegroundService(
+                    this,
+                    Intent(this, RigmeshNodeService::class.java).apply {
+                        action = RigmeshNodeService.ACTION_APPLY_PREFS
+                    },
+                )
+            } catch (_: Exception) {
+            }
         }
     }
 

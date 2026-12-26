@@ -5,9 +5,12 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -15,13 +18,19 @@ import android.os.IBinder
 import android.os.Looper
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
+import org.json.JSONArray
 import org.json.JSONObject
+import org.valgorithms.rigmesh.agent.AgentAuditLogger
+import org.valgorithms.rigmesh.agent.AndroidAgentControlHandler
 import org.valgorithms.rigmesh.hardware.AndroidHardwareDiscovery
 import org.valgorithms.rigmesh.hardware.AndroidTelemetryProvider
 import org.valgorithms.rigmesh.hardware.SystemTelemetrySource
 import org.valgorithms.rigmesh.peripherals.AndroidTouchGestureTranslator
+import org.valgorithms.rigmesh.peripherals.ScreenPoint
+import org.valgorithms.rigmesh.peripherals.TranslatedAndroidAction
 import org.valgorithms.rigmesh.policy.MobileSharePolicy
 import org.valgorithms.rigmesh.protocol.PrivacySanitizer
+import org.valgorithms.rigmesh.security.AiAutonomyTier
 import org.valgorithms.rigmesh.security.DiscoveryPolicy
 import org.valgorithms.rigmesh.security.PersistentNodeStore
 import org.valgorithms.rigmesh.security.TrustedPeer
@@ -47,6 +56,8 @@ data class HostNodeStatus(
     val screenShareActive: Boolean = false,
     val unattendedControlActive: Boolean = false,
     val discoveryPolicy: DiscoveryPolicy = DiscoveryPolicy.LAN_ALL,
+    val aiAutonomyTier: AiAutonomyTier = AiAutonomyTier.OFF,
+    val agentEmergencyStopped: Boolean = false,
     val pairing: LanPairingWindowStatus = LanPairingWindowStatus(
         open = false,
         formattedPin = null,
@@ -62,6 +73,7 @@ class RigmeshNodeService : Service() {
     private val trustLock = Any()
     private val udpLock = Any()
     private var workerServer: AndroidWorkerServer? = null
+    private var agentControlHandler: AndroidAgentControlHandler? = null
     private var workerLanBound: Boolean = false
     private var workerEnabled: Boolean = false
     private var screenShareActive: Boolean = false
@@ -69,6 +81,8 @@ class RigmeshNodeService : Service() {
     private var unattendedController: AndroidHostSessionController? = null
     @Volatile private var unattendedControlActive: Boolean = false
     @Volatile private var discoveryPolicy: DiscoveryPolicy = DiscoveryPolicy.LAN_ALL
+    @Volatile private var aiAutonomyTier: AiAutonomyTier = AiAutonomyTier.OFF
+    @Volatile private var agentEmergencyStopped: Boolean = false
     private var lanResponder: LanPairingResponder? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var pairingExpiryScheduler: ScheduledExecutorService? = null
@@ -84,7 +98,11 @@ class RigmeshNodeService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val store = PersistentNodeStore(filesDir)
-        discoveryPolicy = store.loadAppPrefs().discoveryPolicy
+        val initialPrefs = store.loadAppPrefs()
+        discoveryPolicy = initialPrefs.discoveryPolicy
+        aiAutonomyTier = initialPrefs.aiAutonomyTier
+        agentEmergencyStopped = initialPrefs.agentEmergencyStopped
+        syncAgentAccessibilityFlags(initialPrefs)
         val action = intent?.action ?: ACTION_START
 
         when (action) {
@@ -165,9 +183,12 @@ class RigmeshNodeService : Service() {
             ACTION_RESTORE_SAVED_STATE -> {
                 val prefs = store.loadAppPrefs()
                 discoveryPolicy = prefs.discoveryPolicy
-                if (prefs.rememberedWorkerEnabled) {
-                    workerEnabled = true
-                    isWorkerEnabled = true
+                aiAutonomyTier = prefs.aiAutonomyTier
+                agentEmergencyStopped = prefs.agentEmergencyStopped
+                syncAgentAccessibilityFlags(prefs)
+                if (prefs.rememberedWorkerEnabled || prefs.aiAutonomyTier != AiAutonomyTier.OFF) {
+                    workerEnabled = prefs.rememberedWorkerEnabled
+                    isWorkerEnabled = prefs.rememberedWorkerEnabled
                     ensureWorkerServer(store)
                     ensureUpdateScheduler(store)
                 }
@@ -178,7 +199,7 @@ class RigmeshNodeService : Service() {
                     isRunning = true
                     startHostForegroundNotification(buildNotificationText())
                     ensureDiscoveryResponder(store)
-                    emitStatus("Restored saved host services (policy=${discoveryPolicy.wireValue}).")
+                    emitStatus("Restored saved host services (policy=${discoveryPolicy.wireValue}, ai=${aiAutonomyTier.wireValue}).")
                     updateHostNotification()
                 } else {
                     shutdownAll("No saved host services enabled.")
@@ -190,6 +211,12 @@ class RigmeshNodeService : Service() {
             ACTION_APPLY_PREFS -> {
                 val prefs = store.loadAppPrefs()
                 discoveryPolicy = prefs.discoveryPolicy
+                aiAutonomyTier = prefs.aiAutonomyTier
+                agentEmergencyStopped = prefs.agentEmergencyStopped
+                syncAgentAccessibilityFlags(prefs)
+                if (prefs.aiAutonomyTier != AiAutonomyTier.OFF) {
+                    ensureWorkerServer(store)
+                }
                 if (prefs.unattendedRemoteControl && !screenShareActive) {
                     ensureUnattendedUdpHost(store)
                 } else if (!prefs.unattendedRemoteControl) {
@@ -199,10 +226,30 @@ class RigmeshNodeService : Service() {
                     isRunning = true
                     startHostForegroundNotification(buildNotificationText())
                     ensureDiscoveryResponder(store)
-                    emitStatus("Applied automation preferences (policy=${discoveryPolicy.wireValue}).")
+                    emitStatus("Applied automation preferences (policy=${discoveryPolicy.wireValue}, ai=${aiAutonomyTier.wireValue}).")
                     updateHostNotification()
                 } else {
                     shutdownAll("Automation preferences applied; host service idle.")
+                    stopSelf()
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_TOGGLE_AGENT_ESTOP -> {
+                val nextStopped = if (intent?.hasExtra(EXTRA_ENABLED) == true) {
+                    intent.getBooleanExtra(EXTRA_ENABLED, true)
+                } else {
+                    !store.loadAppPrefs().agentEmergencyStopped
+                }
+                val updated = store.updateAppPrefs { it.copy(agentEmergencyStopped = nextStopped) }
+                agentEmergencyStopped = updated.agentEmergencyStopped
+                aiAutonomyTier = updated.aiAutonomyTier
+                syncAgentAccessibilityFlags(updated)
+                if (shouldKeepServiceAlive()) {
+                    emitStatus(if (nextStopped) "AI Emergency Stop ENABLED." else "AI Emergency Stop cleared.")
+                    updateHostNotification()
+                } else {
+                    shutdownAll(if (nextStopped) "AI Emergency Stop ENABLED." else "Host service idle.")
                     stopSelf()
                 }
                 return START_NOT_STICKY
@@ -263,7 +310,134 @@ class RigmeshNodeService : Service() {
 
     private fun shouldKeepServiceAlive(): Boolean {
         val pairingOpen = lanResponder?.isPairingOpen() == true
-        return workerEnabled || screenShareActive || unattendedControlActive || pairingOpen
+        return workerEnabled || screenShareActive || unattendedControlActive || pairingOpen || aiAutonomyTier != AiAutonomyTier.OFF
+    }
+
+    private fun syncAgentAccessibilityFlags(prefs: org.valgorithms.rigmesh.security.AndroidAppPrefs) {
+        val aiActive = prefs.aiAutonomyTier != AiAutonomyTier.OFF && !prefs.agentEmergencyStopped
+        RigmeshInputAccessibilityService.agentControlAllowed = aiActive && prefs.aiAutonomyTier.rank >= AiAutonomyTier.OPERATOR.rank
+        RigmeshInputAccessibilityService.screenshotAllowed = aiActive
+        RigmeshInputAccessibilityService.uiTreeAllowed = aiActive && prefs.agentUiTreeEnabled
+    }
+
+    private fun ensureAgentControlHandler(store: PersistentNodeStore): AndroidAgentControlHandler {
+        agentControlHandler?.let { return it }
+        val identity = store.loadOrCreateIdentity()
+        val audit = AgentAuditLogger(filesDir)
+        val handler = AndroidAgentControlHandler(
+            localPeerId = identity.peerId,
+            baseDir = filesDir,
+            nodeStore = store,
+            auditLogger = audit,
+            trustStoreProvider = { store.loadTrustStoreCached() },
+            displaySizeProvider = { realDisplaySize() },
+            screenshotProvider = { maxW, quality ->
+                val svc = RigmeshInputAccessibilityService.instance
+                svc?.takeAccessibilityScreenshot(maxW, quality)
+                    ?: JSONObject()
+                        .put("ok", false)
+                        .put("agent_error", "Accessibility Service is not enabled on this phone.")
+                        .put("provenance", "untested")
+            },
+            uiTreeProvider = { maxNodes, includeInvisible ->
+                val svc = RigmeshInputAccessibilityService.instance
+                svc?.captureUiTree(maxNodes, includeInvisible)
+                    ?: JSONObject()
+                        .put("ok", false)
+                        .put("agent_error", "Accessibility Service is not enabled on this phone.")
+                        .put("provenance", "untested")
+            },
+            uiActionProvider = { nodeId, action, text ->
+                RigmeshInputAccessibilityService.instance?.performUiNodeAction(nodeId, action, text) ?: false
+            },
+            tapProvider = { px, py, isDouble ->
+                val svc = RigmeshInputAccessibilityService.instance ?: return@AndroidAgentControlHandler false
+                val ok = svc.executeAction(TranslatedAndroidAction.TouchStroke(listOf(ScreenPoint(px, py)), 65L))
+                if (isDouble && ok) {
+                    mainHandler.postDelayed({
+                        svc.executeAction(TranslatedAndroidAction.TouchStroke(listOf(ScreenPoint(px, py)), 65L))
+                    }, 110L)
+                }
+                ok
+            },
+            dragProvider = { x1, y1, x2, y2, durationMs ->
+                RigmeshInputAccessibilityService.instance?.executeAction(
+                    TranslatedAndroidAction.TouchStroke(listOf(ScreenPoint(x1, y1), ScreenPoint(x2, y2)), durationMs),
+                ) ?: false
+            },
+            scrollProvider = { dx, dy ->
+                val (dw, dh) = realDisplaySize()
+                val cx = dw / 2f
+                val cy = dh / 2f
+                val tx = (cx - dx.toFloat().coerceIn(-dw * 0.4f, dw * 0.4f)).coerceIn(20f, dw - 20f)
+                val ty = (cy + dy.toFloat().coerceIn(-dh * 0.4f, dh * 0.4f)).coerceIn(20f, dh - 20f)
+                RigmeshInputAccessibilityService.instance?.executeAction(
+                    TranslatedAndroidAction.TouchStroke(listOf(ScreenPoint(cx, cy), ScreenPoint(tx, ty)), 260L),
+                ) ?: false
+            },
+            typeTextProvider = { text ->
+                RigmeshInputAccessibilityService.instance?.typeTextIntoFocusedField(text) ?: false
+            },
+            navProvider = { action ->
+                RigmeshInputAccessibilityService.instance?.performNavAction(action) ?: false
+            },
+            clipboardGetProvider = {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clip = cm?.primaryClip
+                if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(this)?.toString() else null
+            },
+            clipboardSetProvider = { text ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@AndroidAgentControlHandler false
+                cm.setPrimaryClip(ClipData.newPlainText("rigmesh", text))
+                true
+            },
+            listAppsProvider = {
+                val arr = JSONArray()
+                try {
+                    val launchIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                    val resolved = packageManager.queryIntentActivities(launchIntent, 0)
+                    for (ri in resolved.take(200)) {
+                        val pkg = ri.activityInfo?.packageName ?: continue
+                        val label = ri.loadLabel(packageManager)?.toString() ?: pkg
+                        arr.put(JSONObject().put("id", pkg).put("name", label))
+                    }
+                } catch (_: Exception) {
+                }
+                arr
+            },
+            launchAppProvider = { pkg ->
+                try {
+                    val intent = packageManager.getLaunchIntentForPackage(pkg) ?: return@AndroidAgentControlHandler false
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(intent)
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            },
+            openUrlProvider = { url ->
+                try {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(intent)
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            },
+            accessibilityReadyProvider = { RigmeshInputAccessibilityService.isEnabled },
+            onEmergencyStopChanged = { stopped ->
+                agentEmergencyStopped = stopped
+                syncAgentAccessibilityFlags(store.loadAppPrefs())
+                mainHandler.post {
+                    emitStatus(if (stopped) "AI Emergency Stop ENABLED remotely." else "AI Emergency Stop cleared remotely.")
+                    updateHostNotification()
+                }
+            },
+        )
+        agentControlHandler = handler
+        return handler
     }
 
     private fun currentServicePort(): Int {
@@ -276,6 +450,7 @@ class RigmeshNodeService : Service() {
         if (workerServer != null) return
         val identity = store.loadOrCreateIdentity()
         val trustStore = synchronized(trustLock) { store.loadTrustStore() }
+        val agentHandler = ensureAgentControlHandler(store)
         val server = AndroidWorkerServer(
             identity = identity,
             trustStore = trustStore,
@@ -293,6 +468,7 @@ class RigmeshNodeService : Service() {
             updateTriggerHandler = { triggerBackgroundUpdateCheck(store, force = true) },
             telemetryProvider = AndroidTelemetryProvider(SystemTelemetrySource(applicationContext)),
             wifiProvider = { AndroidHardwareDiscovery.isUnmeteredWifi(applicationContext) },
+            agentFrameHandler = { frame, peerId -> agentHandler.handleFrame(frame, peerId) },
         )
         if (trustStore.allPeers().any { !it.revoked }) {
             try {
@@ -346,6 +522,7 @@ class RigmeshNodeService : Service() {
                 return
             }
             val identity = store.loadOrCreateIdentity()
+            val agentHandler = ensureAgentControlHandler(store)
             val translator = AndroidTouchGestureTranslator(
                 screenWidthProvider = { realDisplaySize().first },
                 screenHeightProvider = { realDisplaySize().second },
@@ -363,6 +540,7 @@ class RigmeshNodeService : Service() {
                     }
                 },
                 onRequestKeyFrame = {},
+                agentFrameHandler = { frame, peerId -> agentHandler.handleFrame(frame, peerId) },
             )
             val server = AndroidUdpLoopbackServer(
                 identity = identity,
@@ -618,6 +796,19 @@ class RigmeshNodeService : Service() {
             )
             builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Close PIN", closeIntent)
         }
+        if (aiAutonomyTier != AiAutonomyTier.OFF) {
+            val estopIntent = PendingIntent.getService(
+                this,
+                3,
+                Intent(this, RigmeshNodeService::class.java).apply {
+                    action = ACTION_TOGGLE_AGENT_ESTOP
+                    putExtra(EXTRA_ENABLED, !agentEmergencyStopped)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val estopLabel = if (agentEmergencyStopped) "Resume AI" else "Pause AI (E-Stop)"
+            builder.addAction(android.R.drawable.ic_media_pause, estopLabel, estopIntent)
+        }
         return builder.build()
     }
 
@@ -650,6 +841,8 @@ class RigmeshNodeService : Service() {
             screenShareActive = screenShareActive,
             unattendedControlActive = unattendedControlActive,
             discoveryPolicy = discoveryPolicy,
+            aiAutonomyTier = aiAutonomyTier,
+            agentEmergencyStopped = agentEmergencyStopped,
             pairing = lanResponder?.activePairingStatus() ?: LanPairingWindowStatus(false, null, 0, 0, 0L),
             statusMessage = message,
         )
@@ -815,6 +1008,7 @@ class RigmeshNodeService : Service() {
         const val ACTION_RESTORE_SAVED_STATE = "org.valgorithms.rigmesh.action.RESTORE_SAVED_STATE"
         const val ACTION_APPLY_PREFS = "org.valgorithms.rigmesh.action.APPLY_PREFS"
         const val ACTION_SET_UNATTENDED_CONTROL = "org.valgorithms.rigmesh.action.SET_UNATTENDED_CONTROL"
+        const val ACTION_TOGGLE_AGENT_ESTOP = "org.valgorithms.rigmesh.action.TOGGLE_AGENT_ESTOP"
         const val EXTRA_TTL_SECONDS = "ttl_seconds"
         const val EXTRA_SCREEN_SHARE_ACTIVE = "screen_share_active"
         const val EXTRA_ENABLED = "enabled"

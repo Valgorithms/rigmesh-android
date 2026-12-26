@@ -31,6 +31,7 @@ class AndroidHostSessionController(
     private val onRequestKeyFrame: () -> Unit,
     private val clockMsProvider: () -> Long = { System.currentTimeMillis() },
     private val provenance: String = "measured",
+    private val agentFrameHandler: ((Frame, String) -> Frame)? = null,
 ) {
     private data class StreamSession(
         val sessionId: String,
@@ -55,6 +56,10 @@ class AndroidHostSessionController(
         if (peer == null || peer.revoked) {
             revokePeer(remotePeerId)
             return Frame(JSONObject().put("ok", false).put("error", "untrusted or revoked peer"))
+        }
+        if (op.startsWith("agent_")) {
+            return agentFrameHandler?.invoke(frame, remotePeerId)
+                ?: Frame(JSONObject().put("ok", false).put("agent_error", "Agent control handler is not configured."))
         }
 
         return when (op) {

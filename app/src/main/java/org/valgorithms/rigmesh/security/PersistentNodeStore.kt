@@ -21,6 +21,22 @@ enum class DiscoveryPolicy(val wireValue: String) {
     }
 }
 
+enum class AiAutonomyTier(val wireValue: String, val rank: Int) {
+    OFF("off", 0),
+    OBSERVE("observe", 1),
+    OPERATOR("operator", 2),
+    FULL("full", 3);
+
+    companion object {
+        fun fromWire(raw: String?): AiAutonomyTier = when (raw?.trim()?.lowercase()) {
+            "observe" -> OBSERVE
+            "operator" -> OPERATOR
+            "full" -> FULL
+            else -> OFF
+        }
+    }
+}
+
 data class AndroidAppPrefs(
     val discoveryPolicy: DiscoveryPolicy = DiscoveryPolicy.LAN_ALL,
     val autoRefreshLanEndpoints: Boolean = true,
@@ -31,6 +47,10 @@ data class AndroidAppPrefs(
     val startHostOnBoot: Boolean = false,
     val unattendedRemoteControl: Boolean = false,
     val preferredScaleMode: String = "fit",
+    val aiAutonomyTier: AiAutonomyTier = AiAutonomyTier.OFF,
+    val agentUiTreeEnabled: Boolean = false,
+    val agentAllowClipboard: Boolean = false,
+    val agentEmergencyStopped: Boolean = false,
 )
 
 /**
@@ -225,6 +245,10 @@ class PersistentNodeStore(private val baseDir: File) {
                 startHostOnBoot = obj.optBoolean("start_host_on_boot", false),
                 unattendedRemoteControl = obj.optBoolean("unattended_remote_control", false),
                 preferredScaleMode = scaleMode,
+                aiAutonomyTier = AiAutonomyTier.fromWire(obj.optString("ai_autonomy_tier", AiAutonomyTier.OFF.wireValue)),
+                agentUiTreeEnabled = obj.optBoolean("agent_ui_tree_enabled", false),
+                agentAllowClipboard = obj.optBoolean("agent_allow_clipboard", false),
+                agentEmergencyStopped = obj.optBoolean("agent_emergency_stopped", false),
             )
         } catch (_: Exception) {
             AndroidAppPrefs()
@@ -245,6 +269,10 @@ class PersistentNodeStore(private val baseDir: File) {
             .put("start_host_on_boot", prefs.startHostOnBoot)
             .put("unattended_remote_control", prefs.unattendedRemoteControl)
             .put("preferred_scale_mode", scaleMode)
+            .put("ai_autonomy_tier", prefs.aiAutonomyTier.wireValue)
+            .put("agent_ui_tree_enabled", prefs.agentUiTreeEnabled)
+            .put("agent_allow_clipboard", prefs.agentAllowClipboard)
+            .put("agent_emergency_stopped", prefs.agentEmergencyStopped)
         writePrivateText(appPrefsFile, root.toString(2))
     }
 
