@@ -266,7 +266,8 @@ class BsmOperatorClientTest {
         assertEquals("peer_01", seen[0].getString("peer_id"))
         // stop (index 1) and restart (index 2) must carry strict boolean confirmed: true + valid receipt_id
         for (idx in listOf(1, 2)) {
-            assertTrue(seen[idx].get("confirmed") === java.lang.Boolean.TRUE)
+            assertTrue(seen[idx].get("confirmed") is Boolean)
+            assertEquals(true, seen[idx].get("confirmed"))
             assertTrue(receiptRegex.matches(seen[idx].getString("receipt_id")))
         }
 
@@ -373,7 +374,8 @@ class BsmOperatorClientTest {
         val longReason = "  " + "r".repeat(250) + "  "
         val okRes = okClient.estop(confirmed = true, reason = longReason)
         assertEquals("bsm.estop", sentHeader.getString("op"))
-        assertTrue(sentHeader.get("confirmed") === java.lang.Boolean.TRUE)
+        assertTrue(sentHeader.get("confirmed") is Boolean)
+        assertEquals(true, sentHeader.get("confirmed"))
         assertTrue(receiptRegex.matches(sentHeader.getString("receipt_id")))
         assertEquals(200, sentHeader.getString("reason").length)
         assertTrue(okRes.ok)

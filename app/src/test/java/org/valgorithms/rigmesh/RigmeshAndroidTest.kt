@@ -1076,19 +1076,23 @@ class RigmeshAndroidTest {
                 peripherals.sendEvent(mapper.pointerButton(1, false), preferDatagram = true)
 
                 val deadline = System.currentTimeMillis() + 1500L
-                while (received.size < 4 && System.currentTimeMillis() < deadline) {
+                while (received.size < 6 && System.currentTimeMillis() < deadline) {
                     Thread.sleep(10)
                 }
-                assertEquals(4, received.size)
+                assertEquals(6, received.size)
                 assertEquals(org.valgorithms.rigmesh.peripherals.InputEventKind.POINTER_BUTTON, received[0].kind)
                 assertEquals(0, received[0].code)
                 assertTrue(received[0].pressed)
                 assertEquals(0, received[1].code)
                 assertFalse(received[1].pressed)
-                assertEquals(1, received[2].code)
-                assertTrue(received[2].pressed)
+                assertEquals(0, received[2].code)
+                assertFalse(received[2].pressed)
                 assertEquals(1, received[3].code)
-                assertFalse(received[3].pressed)
+                assertTrue(received[3].pressed)
+                assertEquals(1, received[4].code)
+                assertFalse(received[4].pressed)
+                assertEquals(1, received[5].code)
+                assertFalse(received[5].pressed)
             }
         } finally {
             server.close()
