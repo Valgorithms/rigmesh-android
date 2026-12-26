@@ -281,6 +281,25 @@ class MainActivity : AppCompatActivity() {
         val btnEnableAccessibility = findViewById<Button>(R.id.btnEnableAccessibility)
         val btnUpdate = findViewById<Button>(R.id.btnCheckUpdate)
 
+        val baseScrollPadLeft = mainScrollView.paddingLeft
+        val baseScrollPadTop = mainScrollView.paddingTop
+        val baseScrollPadRight = mainScrollView.paddingRight
+        val baseScrollPadBottom = mainScrollView.paddingBottom
+        mainScrollView.clipToPadding = false
+        ViewCompat.setOnApplyWindowInsetsListener(mainScrollView) { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+            )
+            view.setPadding(
+                baseScrollPadLeft + bars.left,
+                baseScrollPadTop + bars.top,
+                baseScrollPadRight + bars.right,
+                baseScrollPadBottom + bars.bottom,
+            )
+            insets
+        }
+        ViewCompat.requestApplyInsets(mainScrollView)
+
         val baseHudPadPx = (8 * resources.displayMetrics.density).toInt()
         ViewCompat.setOnApplyWindowInsetsListener(fullscreenHudWrapper) { view, insets ->
             val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
