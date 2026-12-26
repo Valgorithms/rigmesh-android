@@ -14,6 +14,8 @@ import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
 import android.view.GestureDetector
@@ -64,7 +66,9 @@ import org.valgorithms.rigmesh.peripherals.PeripheralRemoteClient
 import org.valgorithms.rigmesh.peripherals.TouchGamepadMapper
 import org.valgorithms.rigmesh.policy.MobileSharePolicy
 import org.valgorithms.rigmesh.protocol.PrivacySanitizer
+import org.valgorithms.rigmesh.security.AndroidAppPrefs
 import org.valgorithms.rigmesh.security.DeviceIdentity
+import org.valgorithms.rigmesh.security.DiscoveryPolicy
 import org.valgorithms.rigmesh.security.PairingManager
 import org.valgorithms.rigmesh.security.PersistentNodeStore
 import org.valgorithms.rigmesh.security.TrustStore
@@ -88,6 +92,7 @@ import org.valgorithms.rigmesh.stream.VideoScaleMode
 import org.valgorithms.rigmesh.stream.VideoViewportLayout
 import org.valgorithms.rigmesh.stream.VideoViewportZoomState
 import org.valgorithms.rigmesh.updater.ApkReleaseInfo
+import org.valgorithms.rigmesh.wan.AutoReconnectBackoff
 import org.valgorithms.rigmesh.updater.AutoUpdateCoordinator
 import org.valgorithms.rigmesh.updater.GitHubApkUpdater
 import org.valgorithms.rigmesh.vgpu.AndroidPoolClient
@@ -188,6 +193,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var nodeStore: PersistentNodeStore
     private lateinit var tvUpdateView: TextView
     private lateinit var swAutoUpdateView: SwitchMaterial
+    private lateinit var tvDiscoveryRuleValue: TextView
+    private lateinit var btnDiscoveryRule: Button
+    private lateinit var swAutoRefreshLan: SwitchMaterial
+    private lateinit var swAutoReconnect: SwitchMaterial
+    private lateinit var btnSelectReconnectTarget: Button
+    private lateinit var swUnattendedControl: SwitchMaterial
+    private lateinit var swStartHostOnBoot: SwitchMaterial
+    private lateinit var tvAutomationStatus: TextView
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val autoReconnectBackoff = AutoReconnectBackoff()
+    @Volatile private var manualDisconnect: Boolean = false
+    @Volatile private var autoReconnectRunnable: Runnable? = null
+    private var restoringAutomationUi: Boolean = false
 
     private val backPressedCallback = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
@@ -297,6 +315,14 @@ class MainActivity : AppCompatActivity() {
         bsmRegionsContainer = findViewById(R.id.bsmRegionsContainer)
         btnBsmEstop = findViewById(R.id.btnBsmEstop)
         val btnEnableAccessibility = findViewById<Button>(R.id.btnEnableAccessibility)
+        tvDiscoveryRuleValue = findViewById(R.id.tvDiscoveryRuleValue)
+        btnDiscoveryRule = findViewById(R.id.btnDiscoveryRule)
+        swAutoRefreshLan = findViewById(R.id.swAutoRefreshLan)
+        swAutoReconnect = findViewById(R.id.swAutoReconnect)
+        btnSelectReconnectTarget = findViewById(R.id.btnSelectReconnectTarget)
+        swUnattendedControl = findViewById(R.id.swUnattendedControl)
+        swStartHostOnBoot = findViewById(R.id.swStartHostOnBoot)
+        tvAutomationStatus = findViewById(R.id.tvAutomationStatus)
         val btnUpdate = findViewById<Button>(R.id.btnCheckUpdate)
 
         val baseScrollPadLeft = mainScrollView.paddingLeft
@@ -343,6 +369,9 @@ class MainActivity : AppCompatActivity() {
 
         val store = PersistentNodeStore(filesDir)
         nodeStore = store
+        val initialPrefs = store.loadAppPrefs()
+        videoScaleMode = if (initialPrefs.preferredScaleMode == "fill") VideoScaleMode.FILL else VideoScaleMode.FIT
+        btnScaleFullscreen.text = if (videoScaleMode == VideoScaleMode.FIT) "Fit" else "Fill"
         swAutoUpdateView.isChecked = store.loadAutoUpdateEnabled()
         val identity = store.loadOrCreateIdentity()
 
@@ -358,10 +387,16 @@ class MainActivity : AppCompatActivity() {
         tvHardware.text = "ID: ${identity.peerId.take(14)} | Devices: ${inventory.getInt("device_count")} | Battery: ${snapshot.batteryPercent}% | ${verdict.reason}"
 
         refreshPairedUi(store, tvLanPairStatus, tvPool, btnSwitchHost, etHost, overwriteHostField = false)
+        restoringAutomationUi = true
+        swWorker.isChecked = initialPrefs.rememberedWorkerEnabled || RigmeshNodeService.isWorkerEnabled
+        refreshAutomationUi(store, RigmeshNodeService.currentStatus)
+        restoringAutomationUi = false
+
         RigmeshNodeService.stateListener = { status ->
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) {
                     refreshHostPairingUi(status)
+                    refreshAutomationUi(store, status)
                 }
             }
         }
@@ -371,11 +406,111 @@ class MainActivity : AppCompatActivity() {
                     val msg = "Paired with $label via LAN PIN!"
                     refreshPairedUi(store, tvLanPairStatus, tvPool, btnSwitchHost, etHost, overwriteHostField = !endpoint.isNullOrBlank())
                     refreshHostPairingUi(RigmeshNodeService.currentStatus)
+                    refreshAutomationUi(store, RigmeshNodeService.currentStatus)
                     Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                 }
             }
         }
         refreshHostPairingUi(RigmeshNodeService.currentStatus)
+
+        btnDiscoveryRule.setOnClickListener {
+            val policies = arrayOf(DiscoveryPolicy.LAN_ALL, DiscoveryPolicy.PAIRED_ONLY, DiscoveryPolicy.OFF)
+            val labels = arrayOf("All LAN devices", "Paired devices only", "Off (PIN window only)")
+            val currentIdx = policies.indexOf(store.loadAppPrefs().discoveryPolicy).coerceAtLeast(0)
+            AlertDialog.Builder(this)
+                .setTitle("LAN Discovery Rule")
+                .setSingleChoiceItems(labels, currentIdx) { dialog, which ->
+                    val chosen = policies[which]
+                    store.updateAppPrefs { it.copy(discoveryPolicy = chosen) }
+                    if (RigmeshNodeService.isRunning) {
+                        try {
+                            startService(Intent(this, RigmeshNodeService::class.java).apply {
+                                action = RigmeshNodeService.ACTION_APPLY_PREFS
+                            })
+                        } catch (_: Exception) {
+                        }
+                    }
+                    refreshAutomationUi(store, RigmeshNodeService.currentStatus)
+                    dialog.dismiss()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+
+        swAutoRefreshLan.setOnCheckedChangeListener { _, isChecked ->
+            if (restoringAutomationUi) return@setOnCheckedChangeListener
+            store.updateAppPrefs { it.copy(autoRefreshLanEndpoints = isChecked) }
+            refreshAutomationUi(store, RigmeshNodeService.currentStatus)
+        }
+
+        swAutoReconnect.setOnCheckedChangeListener { _, isChecked ->
+            if (restoringAutomationUi) return@setOnCheckedChangeListener
+            store.updateAppPrefs { it.copy(autoReconnectEnabled = isChecked) }
+            if (!isChecked) {
+                cancelAutoReconnect()
+                autoReconnectBackoff.reset()
+            }
+            refreshAutomationUi(store, RigmeshNodeService.currentStatus)
+        }
+
+        btnSelectReconnectTarget.setOnClickListener {
+            val activePeers = store.loadTrustStore().allPeers().filter { !it.revoked }
+            val endpoints = store.loadPeerEndpoints()
+            val peerIds = mutableListOf("")
+            val labels = mutableListOf("Last connected paired device")
+            for (peer in activePeers) {
+                peerIds.add(peer.peerId)
+                val ep = endpoints[peer.peerId]
+                labels.add(if (!ep.isNullOrBlank()) "${peer.label} ($ep)" else "${peer.label} (no endpoint)")
+            }
+            val currentId = store.loadAppPrefs().autoReconnectPeerId
+            val currentIdx = peerIds.indexOf(currentId).coerceAtLeast(0)
+            AlertDialog.Builder(this)
+                .setTitle("Auto-Reconnect Target")
+                .setSingleChoiceItems(labels.toTypedArray(), currentIdx) { dialog, which ->
+                    store.updateAppPrefs { it.copy(autoReconnectPeerId = peerIds[which]) }
+                    refreshAutomationUi(store, RigmeshNodeService.currentStatus)
+                    dialog.dismiss()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+
+        swUnattendedControl.setOnCheckedChangeListener { _, isChecked ->
+            if (restoringAutomationUi) return@setOnCheckedChangeListener
+            store.updateAppPrefs { it.copy(unattendedRemoteControl = isChecked) }
+            if (isChecked) {
+                ContextCompat.startForegroundService(
+                    this,
+                    Intent(this, RigmeshNodeService::class.java).apply {
+                        action = RigmeshNodeService.ACTION_SET_UNATTENDED_CONTROL
+                        putExtra(RigmeshNodeService.EXTRA_ENABLED, true)
+                    },
+                )
+                if (!RigmeshInputAccessibilityService.isEnabled) {
+                    Toast.makeText(
+                        this,
+                        "Enable Rigmesh in Accessibility Settings so remote touch works without prompts.",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            } else if (RigmeshNodeService.isRunning) {
+                try {
+                    startService(Intent(this, RigmeshNodeService::class.java).apply {
+                        action = RigmeshNodeService.ACTION_SET_UNATTENDED_CONTROL
+                        putExtra(RigmeshNodeService.EXTRA_ENABLED, false)
+                    })
+                } catch (_: Exception) {
+                }
+            }
+            refreshAutomationUi(store, RigmeshNodeService.currentStatus)
+        }
+
+        swStartHostOnBoot.setOnCheckedChangeListener { _, isChecked ->
+            if (restoringAutomationUi) return@setOnCheckedChangeListener
+            store.updateAppPrefs { it.copy(startHostOnBoot = isChecked) }
+            refreshAutomationUi(store, RigmeshNodeService.currentStatus)
+        }
 
         btnHostPairingPin.setOnClickListener {
             val openNow = RigmeshNodeService.currentStatus.pairing.open
@@ -414,9 +549,22 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Throwable) {
                     emptyList()
                 }
+                val refreshed = if (store.loadAppPrefs().autoRefreshLanEndpoints && found.isNotEmpty()) {
+                    try {
+                        LanPairingClient.refreshPairedEndpoints(store, found)
+                    } catch (_: Throwable) {
+                        0
+                    }
+                } else {
+                    0
+                }
                 runOnUiThread {
                     btnScanLan.isEnabled = true
                     if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (refreshed > 0) {
+                        refreshPairedUi(store, tvLanPairStatus, tvPool, btnSwitchHost, etHost, overwriteHostField = false)
+                        Toast.makeText(this, "Refreshed $refreshed paired IP(s) on LAN.", Toast.LENGTH_SHORT).show()
+                    }
                     showDiscoveredPeersDialog(
                         peers = found,
                         store = store,
@@ -474,6 +622,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         swWorker.setOnCheckedChangeListener { _, isChecked ->
+            if (restoringAutomationUi) return@setOnCheckedChangeListener
+            store.updateAppPrefs { it.copy(rememberedWorkerEnabled = isChecked) }
             if (isChecked) {
                 ContextCompat.startForegroundService(
                     this,
@@ -499,6 +649,28 @@ class MainActivity : AppCompatActivity() {
                 }
             } else {
                 "Worker listener stopped."
+            }
+        }
+
+        if (initialPrefs.rememberedWorkerEnabled && !RigmeshNodeService.isWorkerEnabled) {
+            try {
+                ContextCompat.startForegroundService(
+                    this,
+                    Intent(this, RigmeshNodeService::class.java).apply {
+                        action = RigmeshNodeService.ACTION_START
+                    },
+                )
+            } catch (_: Exception) {
+            }
+        } else if (initialPrefs.unattendedRemoteControl && !RigmeshHostStreamService.isSharing) {
+            try {
+                ContextCompat.startForegroundService(
+                    this,
+                    Intent(this, RigmeshNodeService::class.java).apply {
+                        action = RigmeshNodeService.ACTION_APPLY_PREFS
+                    },
+                )
+            } catch (_: Exception) {
             }
         }
 
@@ -639,201 +811,301 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        btnConnectStream.setOnClickListener {
-            val target = etHost.text?.toString()?.trim().orEmpty()
-            if (target.isEmpty() || !target.contains(':')) {
-                val msg = "Enter a paired host:port before connecting."
-                tvStream.text = msg
-                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
+        lateinit var connectStreamToHost: (String, Boolean) -> Unit
+
+        fun scheduleAutoReconnectIfEnabled(reason: String) {
+            val prefs = store.loadAppPrefs()
+            if (manualDisconnect || !prefs.autoReconnectEnabled || isFinishing || isDestroyed) {
+                return
             }
-            val currentTrust = store.loadTrustStore()
-            if (currentTrust.allPeers().isEmpty()) {
-                val msg = "Import a WAN invite or pair before connecting."
-                tvStream.text = msg
-                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
+            if (autoReconnectRunnable != null) {
+                return
             }
-            val host = target.substringBeforeLast(':')
-            val port = target.substringAfterLast(':').toIntOrNull()
-            if (port == null || port !in 1..65535) {
-                val msg = "Invalid port in $target."
-                tvStream.text = msg
-                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            tvStream.text = "Connecting encrypted UDP stream & input..."
-            tvVideoStats.text = "Connecting live video stream..."
-            Thread {
-                val outcome = try {
-                    disconnectRemoteSession()
-                    val udp = AndroidUdpTransportClient(host, port, identity, currentTrust)
-                    val rttMs = udp.probeRttMs()
-                    udp.connect()
-                    val isLan = isPrivateLanHost(host)
-                    val stream = StreamReceiverClient(
-                        udpClient = udp,
-                        reassembler = FrameReassembler.forNetworkMode(isLan),
-                    )
-                    val feedbackTracker = RollingFeedbackTracker(initialRttMs = rttMs)
-                    val peripherals = PeripheralRemoteClient(udpClient = udp)
-                    val requestedProfile = JSONObject()
-                        .put("width", 1280)
-                        .put("height", 720)
-                        .put("fps", if (isLan) 60 else 30)
-                        .put("bitrate_kbps", if (isLan) 8000 else 4000)
-                        .put("video_codec", "h264")
-                    val session = stream.openSession(
-                        applicationId = "desktop",
-                        profileJson = requestedProfile,
-                        preferSkipCrc = true,
-                        maxFragmentPayload = StreamReceiverClient.maxFragmentPayloadForMode(isLan),
-                    )
-                    val sessionId = session.optString("session_id", "")
-                    val sessProfile = session.optJSONObject("profile")
-                    val width = sessProfile?.optInt("width", 1280) ?: 1280
-                    val height = sessProfile?.optInt("height", 720) ?: 720
-                    val mime = if (sessProfile?.optString("video_codec", "h264") == "h265") {
-                        MediaFormat.MIMETYPE_VIDEO_HEVC
-                    } else {
-                        MediaFormat.MIMETYPE_VIDEO_AVC
+            val delayMs = autoReconnectBackoff.nextDelayMs()
+            val sec = (delayMs / 1000L).coerceAtLeast(1L)
+            tvStream.text = "$reason — auto-reconnecting in ${sec}s..."
+            val runnable = Runnable {
+                autoReconnectRunnable = null
+                if (manualDisconnect || isFinishing || isDestroyed || activeStreamClient != null) {
+                    return@Runnable
+                }
+                val latestPrefs = store.loadAppPrefs()
+                if (!latestPrefs.autoReconnectEnabled) {
+                    return@Runnable
+                }
+                Thread {
+                    if (latestPrefs.autoRefreshLanEndpoints) {
+                        try {
+                            val found = LanPairingClient.discover(
+                                identity = identity,
+                                localLabel = "android-phone",
+                                discoveryPort = LanPairingCrypto.DEFAULT_DISCOVERY_PORT,
+                                timeoutMs = 1500,
+                            )
+                            if (found.isNotEmpty()) {
+                                LanPairingClient.refreshPairedEndpoints(store, found)
+                            }
+                        } catch (_: Throwable) {
+                        }
                     }
-                    peripherals.acquireLease(listOf("input_pointer", "input_gamepad"))
-                    val hidStatus = peripherals.status()
-                    val driver = hidStatus.optString("driver", "unknown")
-                    val isLive = driver == "native-hid-bridge"
+                    val trust = store.loadTrustStore()
+                    val eps = store.loadPeerEndpoints()
+                    val targetPeerId = AutoReconnectBackoff.resolveTargetPeerId(latestPrefs, trust, eps)
+                    val resolvedEp = if (targetPeerId != null) {
+                        eps[targetPeerId]
+                    } else {
+                        etHost.text?.toString()?.trim()?.takeIf { it.contains(':') }
+                    }
+                    runOnUiThread {
+                        if (manualDisconnect || isFinishing || isDestroyed || activeStreamClient != null) {
+                            return@runOnUiThread
+                        }
+                        if (!resolvedEp.isNullOrBlank()) {
+                            etHost.setText(resolvedEp)
+                            connectStreamToHost(resolvedEp, true)
+                        } else {
+                            tvStream.text = "Auto-reconnect paused: no paired host endpoint available."
+                        }
+                    }
+                }.start()
+            }
+            autoReconnectRunnable = runnable
+            mainHandler.postDelayed(runnable, delayMs)
+        }
 
-                    sentHidEvents.set(0L)
-                    decodedVideoFrames.set(0L)
-                    lastInstantIdrNs.set(0L)
-                    pendingTouchDx.set(0)
-                    pendingTouchDy.set(0)
-                    touchFlushQueued.set(false)
-                    hostHidLive = isLive
-                    hostHidDriver = driver
-                    videoWidth = width
-                    videoHeight = height
-                    activeVideoMime = mime
-                    lastKeyframeFrame = null
-                    activeUdpClient = udp
-                    activeUdpEndpoint = target
-                    activeStreamClient = stream
-                    activeFeedbackTracker = feedbackTracker
-                    activePeripheralClient = peripherals
-                    activeStreamSessionId = sessionId.takeIf { it.isNotEmpty() }
+        connectStreamToHost = { rawTarget, isAuto ->
+            val target = rawTarget.trim()
+            if (target.isEmpty() || !target.contains(':')) {
+                if (!isAuto) {
+                    val msg = "Enter a paired host:port before connecting."
+                    tvStream.text = msg
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                val currentTrust = store.loadTrustStore()
+                if (currentTrust.allPeers().isEmpty()) {
+                    if (!isAuto) {
+                        val msg = "Import a WAN invite or pair before connecting."
+                        tvStream.text = msg
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    val host = target.substringBeforeLast(':')
+                    val port = target.substringAfterLast(':').toIntOrNull()
+                    if (port == null || port !in 1..65535) {
+                        if (!isAuto) {
+                            val msg = "Invalid port in $target."
+                            tvStream.text = msg
+                            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                        }
+                    } else {
+                        if (!isAuto) {
+                            manualDisconnect = false
+                            cancelAutoReconnect()
+                            autoReconnectBackoff.reset()
+                        }
+                        val matchedPeerId = store.loadPeerEndpoints().entries.firstOrNull { it.value == target }?.key
+                        store.saveLastHostEndpoint(target)
+                        if (!matchedPeerId.isNullOrBlank()) {
+                            store.updateAppPrefs { it.copy(lastConnectedPeerId = matchedPeerId) }
+                        }
+                        tvStream.text = "Connecting encrypted UDP stream & input..."
+                        tvVideoStats.text = "Connecting live video stream..."
+                        Thread {
+                            val outcome = try {
+                                disconnectRemoteSession()
+                                val udp = AndroidUdpTransportClient(host, port, identity, currentTrust)
+                                val rttMs = udp.probeRttMs()
+                                udp.connect()
+                                val isLan = isPrivateLanHost(host)
+                                val stream = StreamReceiverClient(
+                                    udpClient = udp,
+                                    reassembler = FrameReassembler.forNetworkMode(isLan),
+                                )
+                                val feedbackTracker = RollingFeedbackTracker(initialRttMs = rttMs)
+                                val peripherals = PeripheralRemoteClient(udpClient = udp)
+                                val requestedProfile = JSONObject()
+                                    .put("width", 1280)
+                                    .put("height", 720)
+                                    .put("fps", if (isLan) 60 else 30)
+                                    .put("bitrate_kbps", if (isLan) 8000 else 4000)
+                                    .put("video_codec", "h264")
+                                val session = stream.openSession(
+                                    applicationId = "desktop",
+                                    profileJson = requestedProfile,
+                                    preferSkipCrc = true,
+                                    maxFragmentPayload = StreamReceiverClient.maxFragmentPayloadForMode(isLan),
+                                )
+                                val sessionId = session.optString("session_id", "")
+                                val sessProfile = session.optJSONObject("profile")
+                                val width = sessProfile?.optInt("width", 1280) ?: 1280
+                                val height = sessProfile?.optInt("height", 720) ?: 720
+                                val mime = if (sessProfile?.optString("video_codec", "h264") == "h265") {
+                                    MediaFormat.MIMETYPE_VIDEO_HEVC
+                                } else {
+                                    MediaFormat.MIMETYPE_VIDEO_AVC
+                                }
+                                peripherals.acquireLease(listOf("input_pointer", "input_gamepad"))
+                                val hidStatus = peripherals.status()
+                                val driver = hidStatus.optString("driver", "unknown")
+                                val isLive = driver == "native-hid-bridge"
 
-                    attachVideoDecoderIfReady(activeSurface, width, height, mime)
-                    if (sessionId.isNotEmpty()) {
-                        stream.onIdrNeeded = {
-                            activeFeedbackTracker?.markIdrRequested()
-                            val nowNs = System.nanoTime()
-                            val prevNs = lastInstantIdrNs.get()
-                            if ((prevNs == 0L || nowNs - prevNs >= 350_000_000L) &&
-                                lastInstantIdrNs.compareAndSet(prevNs, nowNs)
-                            ) {
-                                feedbackExecutor.execute {
-                                    val activeStream = activeStreamClient ?: return@execute
-                                    val activeSid = activeStreamSessionId ?: return@execute
-                                    try {
-                                        activeStream.reassembler.consumeIdrRecoveryFlag()
-                                        activeStream.requestIdr(activeSid)
-                                    } catch (_: Exception) {
+                                sentHidEvents.set(0L)
+                                decodedVideoFrames.set(0L)
+                                lastInstantIdrNs.set(0L)
+                                pendingTouchDx.set(0)
+                                pendingTouchDy.set(0)
+                                touchFlushQueued.set(false)
+                                hostHidLive = isLive
+                                hostHidDriver = driver
+                                videoWidth = width
+                                videoHeight = height
+                                activeVideoMime = mime
+                                lastKeyframeFrame = null
+                                activeUdpClient = udp
+                                activeUdpEndpoint = target
+                                activeStreamClient = stream
+                                activeFeedbackTracker = feedbackTracker
+                                activePeripheralClient = peripherals
+                                activeStreamSessionId = sessionId.takeIf { it.isNotEmpty() }
+
+                                attachVideoDecoderIfReady(activeSurface, width, height, mime)
+                                if (sessionId.isNotEmpty()) {
+                                    stream.onIdrNeeded = {
+                                        activeFeedbackTracker?.markIdrRequested()
+                                        val nowNs = System.nanoTime()
+                                        val prevNs = lastInstantIdrNs.get()
+                                        if ((prevNs == 0L || nowNs - prevNs >= 350_000_000L) &&
+                                            lastInstantIdrNs.compareAndSet(prevNs, nowNs)
+                                        ) {
+                                            feedbackExecutor.execute {
+                                                val activeStream = activeStreamClient ?: return@execute
+                                                val activeSid = activeStreamSessionId ?: return@execute
+                                                try {
+                                                    activeStream.reassembler.consumeIdrRecoveryFlag()
+                                                    activeStream.requestIdr(activeSid)
+                                                } catch (_: Exception) {
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                var fpsWindowStartMs = System.currentTimeMillis()
+                                var fpsWindowFrames = 0
+                                stream.onFrame { frame ->
+                                    if (frame.track == MediaTrack.AUDIO) {
+                                        if (frame.codec == "ima-adpcm" ||
+                                            (frame.payload.size == 488 && frame.payload[3] == 0.toByte() && frame.payload[7] == 0.toByte())
+                                        ) {
+                                            val player = synchronized(decoderLock) {
+                                                audioPlayer ?: ImaAdpcmAudioPlayer().also { audioPlayer = it }
+                                            }
+                                            player.playBlock(frame.payload)
+                                        }
+                                        return@onFrame
+                                    }
+                                    if (frame.track != MediaTrack.VIDEO) return@onFrame
+                                    if (frame.isKeyframe) {
+                                        lastKeyframeFrame = frame
+                                    }
+                                    val dec = synchronized(decoderLock) { videoDecoder }
+                                    if (stream.reassembler.needsIdrRecovery()) {
+                                        dec?.requestKeyframeWait()
+                                    }
+                                    dec?.decodeFrame(frame)
+                                    val total = decodedVideoFrames.incrementAndGet()
+                                    fpsWindowFrames++
+                                    if (total == 1L || fpsWindowFrames >= 15) {
+                                        val now = System.currentTimeMillis()
+                                        val elapsedSec = ((now - fpsWindowStartMs).coerceAtLeast(1L)) / 1000.0
+                                        val fps = fpsWindowFrames / elapsedSec
+                                        fpsWindowStartMs = now
+                                        fpsWindowFrames = 0
+                                        val dropped = stream.reassembler.droppedVideoFrames()
+                                        runOnUiThread {
+                                            if (isFinishing || isDestroyed || activeStreamClient == null) return@runOnUiThread
+                                            tvVideoStats.text = "LIVE ${videoWidth}x${videoHeight} • ${"%.0f".format(fps)} fps • $total frames (drop=$dropped)"
+                                        }
+                                    }
+                                }
+
+                                udp.startBackgroundReceiver()
+
+                                if (sessionId.isNotEmpty()) {
+                                    val consecutiveFeedbackFailures = AtomicInteger(0)
+                                    feedbackFuture = feedbackExecutor.scheduleAtFixedRate({
+                                        val activeStream = activeStreamClient ?: return@scheduleAtFixedRate
+                                        val activeSid = activeStreamSessionId ?: return@scheduleAtFixedRate
+                                        val tracker = activeFeedbackTracker ?: return@scheduleAtFixedRate
+                                        try {
+                                            if (activeUdpClient === udp && udp.isConnected) {
+                                                runCatching { udp.probeRttMs(probeTimeoutMs = 500, maxAttempts = 1) }
+                                                    .onSuccess { sample -> tracker.recordRttSample(sample) }
+                                            }
+                                            val stats = tracker.buildFeedbackStats(
+                                                sessionId = activeSid,
+                                                reassembler = activeStream.reassembler,
+                                                decodeQueueDepth = 0,
+                                            )
+                                            activeStream.sendFeedback(stats)
+                                            consecutiveFeedbackFailures.set(0)
+                                        } catch (_: Exception) {
+                                            if (consecutiveFeedbackFailures.incrementAndGet() >= 3 && activeUdpClient === udp) {
+                                                disconnectRemoteSession()
+                                                runOnUiThread {
+                                                    if (!isFinishing && !isDestroyed && !manualDisconnect) {
+                                                        tvVideoStats.text = "Connection lost"
+                                                        scheduleAutoReconnectIfEnabled("Connection lost")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }, 2L, 2L, TimeUnit.SECONDS)
+                                }
+
+                                val modeText = if (isLive) "LIVE" else "DRY-RUN: $driver"
+                                runOnUiThread {
+                                    if (isFinishing || isDestroyed) return@runOnUiThread
+                                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                                    updateVideoSurfaceLayout()
+                                    tvVideoStats.text = "Waiting for keyframe (${width}x${height})..."
+                                    viewTouchpad.text = if (isLive) {
+                                        "Remote Touchpad LIVE\nTap = Left Click • 2-Finger Tap = Right Click"
+                                    } else {
+                                        "Touchpad Connected (HOST DRY-RUN: $driver)\nRestart PC with -LiveHid to move cursor"
+                                    }
+                                }
+                                Result.success("Connected (UDP RTT ${"%.1f".format(rttMs)} ms, HID=$modeText, session=${sessionId.take(10)})")
+                            } catch (e: Exception) {
+                                Result.failure(e)
+                            }
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed) return@runOnUiThread
+                                outcome.onSuccess { msg ->
+                                    cancelAutoReconnect()
+                                    autoReconnectBackoff.reset()
+                                    tvStream.text = msg
+                                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                                }.onFailure { err ->
+                                    tvVideoStats.text = "Video idle — connect failed"
+                                    val msg = "Stream connect failed: ${err.message ?: "error"}"
+                                    tvStream.text = msg
+                                    if (!isAuto) {
+                                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                                    }
+                                    if (!manualDisconnect && store.loadAppPrefs().autoReconnectEnabled) {
+                                        scheduleAutoReconnectIfEnabled(msg)
                                     }
                                 }
                             }
-                        }
-                    }
-                    var fpsWindowStartMs = System.currentTimeMillis()
-                    var fpsWindowFrames = 0
-                    stream.onFrame { frame ->
-                        if (frame.track == MediaTrack.AUDIO) {
-                            if (frame.codec == "ima-adpcm" ||
-                                (frame.payload.size == 488 && frame.payload[3] == 0.toByte() && frame.payload[7] == 0.toByte())
-                            ) {
-                                val player = synchronized(decoderLock) {
-                                    audioPlayer ?: ImaAdpcmAudioPlayer().also { audioPlayer = it }
-                                }
-                                player.playBlock(frame.payload)
-                            }
-                            return@onFrame
-                        }
-                        if (frame.track != MediaTrack.VIDEO) return@onFrame
-                        if (frame.isKeyframe) {
-                            lastKeyframeFrame = frame
-                        }
-                        val dec = synchronized(decoderLock) { videoDecoder }
-                        if (stream.reassembler.needsIdrRecovery()) {
-                            dec?.requestKeyframeWait()
-                        }
-                        dec?.decodeFrame(frame)
-                        val total = decodedVideoFrames.incrementAndGet()
-                        fpsWindowFrames++
-                        if (total == 1L || fpsWindowFrames >= 15) {
-                            val now = System.currentTimeMillis()
-                            val elapsedSec = ((now - fpsWindowStartMs).coerceAtLeast(1L)) / 1000.0
-                            val fps = fpsWindowFrames / elapsedSec
-                            fpsWindowStartMs = now
-                            fpsWindowFrames = 0
-                            val dropped = stream.reassembler.droppedVideoFrames()
-                            runOnUiThread {
-                                if (isFinishing || isDestroyed || activeStreamClient == null) return@runOnUiThread
-                                tvVideoStats.text = "LIVE ${videoWidth}x${videoHeight} • ${"%.0f".format(fps)} fps • $total frames (drop=$dropped)"
-                            }
-                        }
-                    }
-
-                    udp.startBackgroundReceiver()
-
-                    if (sessionId.isNotEmpty()) {
-                        feedbackFuture = feedbackExecutor.scheduleAtFixedRate({
-                            val activeStream = activeStreamClient ?: return@scheduleAtFixedRate
-                            val activeSid = activeStreamSessionId ?: return@scheduleAtFixedRate
-                            val tracker = activeFeedbackTracker ?: return@scheduleAtFixedRate
-                            try {
-                                if (activeUdpClient === udp && udp.isConnected) {
-                                    runCatching { udp.probeRttMs(probeTimeoutMs = 500, maxAttempts = 1) }
-                                        .onSuccess { sample -> tracker.recordRttSample(sample) }
-                                }
-                                val stats = tracker.buildFeedbackStats(
-                                    sessionId = activeSid,
-                                    reassembler = activeStream.reassembler,
-                                    decodeQueueDepth = 0,
-                                )
-                                activeStream.sendFeedback(stats)
-                            } catch (_: Exception) {
-                            }
-                        }, 2L, 2L, TimeUnit.SECONDS)
-                    }
-
-                    val modeText = if (isLive) "LIVE" else "DRY-RUN: $driver"
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                        updateVideoSurfaceLayout()
-                        tvVideoStats.text = "Waiting for keyframe (${width}x${height})..."
-                        viewTouchpad.text = if (isLive) {
-                            "Remote Touchpad LIVE\nTap = Left Click • 2-Finger Tap = Right Click"
-                        } else {
-                            "Touchpad Connected (HOST DRY-RUN: $driver)\nRestart PC with -LiveHid to move cursor"
-                        }
-                    }
-                    Result.success("Connected (UDP RTT ${"%.1f".format(rttMs)} ms, HID=$modeText, session=${sessionId.take(10)})")
-                } catch (e: Exception) {
-                    Result.failure(e)
-                }
-                runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    outcome.onSuccess { msg ->
-                        tvStream.text = msg
-                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                    }.onFailure { err ->
-                        tvVideoStats.text = "Video idle — connect failed"
-                        val msg = "Stream connect failed: ${err.message ?: "error"}"
-                        tvStream.text = msg
-                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                        }.start()
                     }
                 }
-            }.start()
+            }
+        }
+
+        btnConnectStream.setOnClickListener {
+            connectStreamToHost(etHost.text?.toString()?.trim().orEmpty(), false)
         }
 
         fun updateTouchpadLabel(count: Long) {
@@ -1117,6 +1389,9 @@ class MainActivity : AppCompatActivity() {
                 VideoScaleMode.FIT
             }
             btnScaleFullscreen.text = if (videoScaleMode == VideoScaleMode.FIT) "Fit" else "Fill"
+            store.updateAppPrefs {
+                it.copy(preferredScaleMode = if (videoScaleMode == VideoScaleMode.FILL) "fill" else "fit")
+            }
             updateVideoSurfaceLayout()
         }
         btnHideHud.setOnClickListener {
@@ -1137,6 +1412,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnPanicRelease.setOnClickListener {
+            manualDisconnect = true
+            cancelAutoReconnect()
+            autoReconnectBackoff.reset()
             tvStream.text = "Sending release-all and closing remote session..."
             tvVideoStats.text = "Video idle — tap Connect Stream & Input"
             viewTouchpad.text = "Remote Touchpad (inactive until connected)"
@@ -1401,6 +1679,27 @@ class MainActivity : AppCompatActivity() {
                 checkForUpdates(installedVersion, tvUpdate, manual = false)
             }
         }, 5L, 5L, TimeUnit.MINUTES)
+
+        if (initialPrefs.autoReconnectEnabled) {
+            val startupTargetPeerId = AutoReconnectBackoff.resolveTargetPeerId(
+                initialPrefs,
+                store.loadTrustStore(),
+                store.loadPeerEndpoints(),
+            )
+            val startupEndpoint = if (startupTargetPeerId != null) {
+                store.loadPeerEndpoints()[startupTargetPeerId]
+            } else {
+                null
+            }
+            if (!startupEndpoint.isNullOrBlank()) {
+                etHost.setText(startupEndpoint)
+                mainHandler.postDelayed({
+                    if (!isFinishing && !isDestroyed && !manualDisconnect && activeStreamClient == null && store.loadAppPrefs().autoReconnectEnabled) {
+                        connectStreamToHost(startupEndpoint, true)
+                    }
+                }, 350L)
+            }
+        }
     }
 
     private fun checkForUpdates(installedVersion: String, tvUpdate: TextView, manual: Boolean) {
@@ -2582,7 +2881,60 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun cancelAutoReconnect() {
+        val pending = autoReconnectRunnable
+        if (pending != null) {
+            mainHandler.removeCallbacks(pending)
+            autoReconnectRunnable = null
+        }
+    }
+
+    private fun refreshAutomationUi(store: PersistentNodeStore, status: HostNodeStatus) {
+        if (!::tvDiscoveryRuleValue.isInitialized || !::tvAutomationStatus.isInitialized) return
+        val prefs = store.loadAppPrefs()
+        val prevRestoring = restoringAutomationUi
+        restoringAutomationUi = true
+        try {
+            val policyLabel = when (prefs.discoveryPolicy) {
+                DiscoveryPolicy.OFF -> "Off (PIN window only)"
+                DiscoveryPolicy.PAIRED_ONLY -> "Paired devices only"
+                DiscoveryPolicy.LAN_ALL -> "All LAN devices"
+            }
+            tvDiscoveryRuleValue.text = "LAN discovery rule: $policyLabel (PIN window always allows pairing)."
+            swAutoRefreshLan.isChecked = prefs.autoRefreshLanEndpoints
+            swAutoReconnect.isChecked = prefs.autoReconnectEnabled
+            swUnattendedControl.isChecked = prefs.unattendedRemoteControl
+            swStartHostOnBoot.isChecked = prefs.startHostOnBoot
+
+            val trust = store.loadTrustStore()
+            val targetLabel = if (prefs.autoReconnectPeerId.isNotBlank()) {
+                val peer = trust.get(prefs.autoReconnectPeerId)
+                peer?.label ?: prefs.autoReconnectPeerId.take(12)
+            } else {
+                "Last Connected"
+            }
+            btnSelectReconnectTarget.text = "Reconnect Target: $targetLabel"
+
+            val unattendedText = when {
+                status.unattendedControlActive && RigmeshInputAccessibilityService.isEnabled ->
+                    "Unattended touch host LIVE on UDP :${RigmeshHostStreamService.HOST_UDP_PORT}"
+                status.unattendedControlActive ->
+                    "UDP :${RigmeshHostStreamService.HOST_UDP_PORT} active — enable Accessibility for touch"
+                prefs.unattendedRemoteControl && RigmeshHostStreamService.isSharing ->
+                    "Screen share holds UDP :${RigmeshHostStreamService.HOST_UDP_PORT} (resumes after stop)"
+                prefs.unattendedRemoteControl ->
+                    "Unattended touch armed (pair a PC to bind UDP :${RigmeshHostStreamService.HOST_UDP_PORT})"
+                else ->
+                    "Unattended touch host OFF"
+            }
+            tvAutomationStatus.text = "$unattendedText • On stock Android, screen video sharing still requires a one-time MediaProjection prompt per capture session."
+        } finally {
+            restoringAutomationUi = prevRestoring
+        }
+    }
+
     override fun onDestroy() {
+        cancelAutoReconnect()
         RigmeshHostStreamService.onStateChanged = null
         RigmeshVpnService.onStateChanged = null
         RigmeshNodeService.stateListener = null

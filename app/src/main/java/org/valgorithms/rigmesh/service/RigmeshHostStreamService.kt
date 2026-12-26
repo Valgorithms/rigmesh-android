@@ -147,6 +147,7 @@ class RigmeshHostStreamService : Service() {
                 enableStunResponder = true,
                 trustStoreProvider = { store.loadTrustStoreCached() },
             )
+            RigmeshNodeService.releaseUnattendedUdpHostForScreenShare()
             val boundPort = server.start(bindAddress = "0.0.0.0", port = HOST_UDP_PORT)
             udpServer = server
 
@@ -231,7 +232,14 @@ class RigmeshHostStreamService : Service() {
     }
 
     private fun stopHosting(message: String) {
-        RigmeshInputAccessibilityService.remoteControlAllowed = false
+        val keepUnattended = try {
+            PersistentNodeStore(filesDir).loadAppPrefs().unattendedRemoteControl
+        } catch (_: Exception) {
+            false
+        }
+        if (!keepUnattended) {
+            RigmeshInputAccessibilityService.remoteControlAllowed = false
+        }
         isSharing = false
         sessionController?.clearAll()
         sessionController = null

@@ -13,18 +13,22 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
 import org.valgorithms.rigmesh.hardware.AndroidHardwareDiscovery
 import org.valgorithms.rigmesh.hardware.AndroidTelemetryProvider
 import org.valgorithms.rigmesh.hardware.SystemTelemetrySource
+import org.valgorithms.rigmesh.peripherals.AndroidTouchGestureTranslator
 import org.valgorithms.rigmesh.policy.MobileSharePolicy
 import org.valgorithms.rigmesh.protocol.PrivacySanitizer
+import org.valgorithms.rigmesh.security.DiscoveryPolicy
 import org.valgorithms.rigmesh.security.PersistentNodeStore
 import org.valgorithms.rigmesh.security.TrustedPeer
 import org.valgorithms.rigmesh.ui.MainActivity
 import org.valgorithms.rigmesh.updater.GitHubApkUpdater
 import org.valgorithms.rigmesh.vgpu.AndroidWorkerServer
+import org.valgorithms.rigmesh.wan.AndroidUdpLoopbackServer
 import org.valgorithms.rigmesh.wan.LanPairingCrypto
 import org.valgorithms.rigmesh.wan.LanPairingResponder
 import org.valgorithms.rigmesh.wan.LanPairingWindowStatus
@@ -41,6 +45,8 @@ data class HostNodeStatus(
     val workerLanBound: Boolean = false,
     val discoveryPort: Int = 0,
     val screenShareActive: Boolean = false,
+    val unattendedControlActive: Boolean = false,
+    val discoveryPolicy: DiscoveryPolicy = DiscoveryPolicy.LAN_ALL,
     val pairing: LanPairingWindowStatus = LanPairingWindowStatus(
         open = false,
         formattedPin = null,
@@ -54,10 +60,15 @@ data class HostNodeStatus(
 class RigmeshNodeService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val trustLock = Any()
+    private val udpLock = Any()
     private var workerServer: AndroidWorkerServer? = null
     private var workerLanBound: Boolean = false
     private var workerEnabled: Boolean = false
     private var screenShareActive: Boolean = false
+    private var unattendedUdpServer: AndroidUdpLoopbackServer? = null
+    private var unattendedController: AndroidHostSessionController? = null
+    @Volatile private var unattendedControlActive: Boolean = false
+    @Volatile private var discoveryPolicy: DiscoveryPolicy = DiscoveryPolicy.LAN_ALL
     private var lanResponder: LanPairingResponder? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var pairingExpiryScheduler: ScheduledExecutorService? = null
@@ -66,8 +77,14 @@ class RigmeshNodeService : Service() {
     private val updateInFlight = AtomicBoolean(false)
     @Volatile private var lastNotifiedTag: String? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        activeInstance = this
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val store = PersistentNodeStore(filesDir)
+        discoveryPolicy = store.loadAppPrefs().discoveryPolicy
         val action = intent?.action ?: ACTION_START
 
         when (action) {
@@ -79,7 +96,7 @@ class RigmeshNodeService : Service() {
                     shutdownAll("Worker listener stopped.")
                     stopSelf()
                 } else {
-                    emitStatus("Worker listener stopped; LAN discovery remains active.")
+                    emitStatus("Worker listener stopped; active host services remain running.")
                     updateHostNotification()
                 }
                 return START_NOT_STICKY
@@ -121,19 +138,101 @@ class RigmeshNodeService : Service() {
 
             ACTION_SET_SCREEN_HOST -> {
                 val active = intent?.getBooleanExtra(EXTRA_SCREEN_SHARE_ACTIVE, false) ?: false
-                screenShareActive = active
                 if (active) {
+                    releaseUnattendedUdpHostSync()
+                    screenShareActive = true
                     isRunning = true
                     startHostForegroundNotification(buildNotificationText())
                     ensureDiscoveryResponder(store)
                     emitStatus("Discoverable on LAN while phone screen sharing is active.")
                     updateHostNotification()
-                } else if (!shouldKeepServiceAlive()) {
-                    shutdownAll("Phone screen sharing and LAN discovery stopped.")
-                    stopSelf()
                 } else {
-                    emitStatus("Phone screen sharing stopped.")
+                    screenShareActive = false
+                    if (store.loadAppPrefs().unattendedRemoteControl) {
+                        ensureUnattendedUdpHost(store)
+                    }
+                    if (!shouldKeepServiceAlive()) {
+                        shutdownAll("Phone screen sharing and LAN discovery stopped.")
+                        stopSelf()
+                    } else {
+                        emitStatus("Phone screen sharing stopped.")
+                        updateHostNotification()
+                    }
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_RESTORE_SAVED_STATE -> {
+                val prefs = store.loadAppPrefs()
+                discoveryPolicy = prefs.discoveryPolicy
+                if (prefs.rememberedWorkerEnabled) {
+                    workerEnabled = true
+                    isWorkerEnabled = true
+                    ensureWorkerServer(store)
+                    ensureUpdateScheduler(store)
+                }
+                if (prefs.unattendedRemoteControl && !screenShareActive) {
+                    ensureUnattendedUdpHost(store)
+                }
+                if (shouldKeepServiceAlive()) {
+                    isRunning = true
+                    startHostForegroundNotification(buildNotificationText())
+                    ensureDiscoveryResponder(store)
+                    emitStatus("Restored saved host services (policy=${discoveryPolicy.wireValue}).")
                     updateHostNotification()
+                } else {
+                    shutdownAll("No saved host services enabled.")
+                    stopSelf()
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_APPLY_PREFS -> {
+                val prefs = store.loadAppPrefs()
+                discoveryPolicy = prefs.discoveryPolicy
+                if (prefs.unattendedRemoteControl && !screenShareActive) {
+                    ensureUnattendedUdpHost(store)
+                } else if (!prefs.unattendedRemoteControl) {
+                    stopUnattendedUdpHost(clearRemoteControlFlag = true)
+                }
+                if (shouldKeepServiceAlive()) {
+                    isRunning = true
+                    startHostForegroundNotification(buildNotificationText())
+                    ensureDiscoveryResponder(store)
+                    emitStatus("Applied automation preferences (policy=${discoveryPolicy.wireValue}).")
+                    updateHostNotification()
+                } else {
+                    shutdownAll("Automation preferences applied; host service idle.")
+                    stopSelf()
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_SET_UNATTENDED_CONTROL -> {
+                val enabled = intent?.getBooleanExtra(EXTRA_ENABLED, false) ?: false
+                val updated = store.updateAppPrefs { it.copy(unattendedRemoteControl = enabled) }
+                discoveryPolicy = updated.discoveryPolicy
+                if (enabled && !screenShareActive) {
+                    ensureUnattendedUdpHost(store)
+                } else if (!enabled) {
+                    stopUnattendedUdpHost(clearRemoteControlFlag = true)
+                }
+                if (shouldKeepServiceAlive()) {
+                    isRunning = true
+                    startHostForegroundNotification(buildNotificationText())
+                    ensureDiscoveryResponder(store)
+                    val msg = if (unattendedControlActive) {
+                        "Unattended remote touch host active on UDP :${RigmeshHostStreamService.HOST_UDP_PORT}."
+                    } else if (enabled) {
+                        "Unattended control armed (pair a PC to bind UDP :${RigmeshHostStreamService.HOST_UDP_PORT})."
+                    } else {
+                        "Unattended remote touch host disabled."
+                    }
+                    emitStatus(msg)
+                    updateHostNotification()
+                } else {
+                    shutdownAll("Unattended remote touch host disabled.")
+                    stopSelf()
                 }
                 return START_NOT_STICKY
             }
@@ -145,6 +244,9 @@ class RigmeshNodeService : Service() {
                 isWorkerEnabled = true
                 startHostForegroundNotification(buildNotificationText())
                 ensureWorkerServer(store)
+                if (store.loadAppPrefs().unattendedRemoteControl && !screenShareActive) {
+                    ensureUnattendedUdpHost(store)
+                }
                 ensureDiscoveryResponder(store)
                 ensureUpdateScheduler(store)
                 val msg = if (workerLanBound) {
@@ -161,11 +263,11 @@ class RigmeshNodeService : Service() {
 
     private fun shouldKeepServiceAlive(): Boolean {
         val pairingOpen = lanResponder?.isPairingOpen() == true
-        return workerEnabled || screenShareActive || pairingOpen
+        return workerEnabled || screenShareActive || unattendedControlActive || pairingOpen
     }
 
     private fun currentServicePort(): Int {
-        if (screenShareActive) return RigmeshHostStreamService.HOST_UDP_PORT
+        if (screenShareActive || unattendedControlActive) return RigmeshHostStreamService.HOST_UDP_PORT
         val bound = workerServer?.boundPort ?: 0
         return if (workerLanBound && bound in 1..65535) bound else DEFAULT_SERVICE_PORT
     }
@@ -221,6 +323,97 @@ class RigmeshNodeService : Service() {
         }
     }
 
+    private fun realDisplaySize(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val bounds = wm.maximumWindowMetrics.bounds
+            bounds.width() to bounds.height()
+        } else {
+            val dm = resources.displayMetrics
+            dm.widthPixels to dm.heightPixels
+        }
+    }
+
+    private fun ensureUnattendedUdpHost(store: PersistentNodeStore) {
+        synchronized(udpLock) {
+            if (screenShareActive) return
+            if (!store.loadAppPrefs().unattendedRemoteControl) return
+            val trustStore = synchronized(trustLock) { store.loadTrustStore() }
+            if (trustStore.allPeers().none { !it.revoked }) return
+            if (unattendedUdpServer != null) {
+                unattendedControlActive = true
+                RigmeshInputAccessibilityService.remoteControlAllowed = true
+                return
+            }
+            val identity = store.loadOrCreateIdentity()
+            val translator = AndroidTouchGestureTranslator(
+                screenWidthProvider = { realDisplaySize().first },
+                screenHeightProvider = { realDisplaySize().second },
+            )
+            val controller = AndroidHostSessionController(
+                localPeerId = identity.peerId,
+                trustStoreProvider = { store.loadTrustStoreCached() },
+                videoWidthProvider = { 160 },
+                videoHeightProvider = { 160 },
+                isInputLiveProvider = { RigmeshInputAccessibilityService.isActiveForRemoteControl },
+                gestureTranslator = translator,
+                onAction = { action ->
+                    mainHandler.post {
+                        RigmeshInputAccessibilityService.instance?.executeAction(action)
+                    }
+                },
+                onRequestKeyFrame = {},
+            )
+            val server = AndroidUdpLoopbackServer(
+                identity = identity,
+                trustStore = trustStore,
+                handler = { frame, peerId -> controller.handleFrame(frame, peerId) },
+                datagramHandler = { bytes, peerId -> controller.handleDatagram(bytes, peerId) },
+                enableStunResponder = true,
+                trustStoreProvider = { store.loadTrustStoreCached() },
+            )
+            try {
+                server.start(bindAddress = "0.0.0.0", port = RigmeshHostStreamService.HOST_UDP_PORT)
+                unattendedController = controller
+                unattendedUdpServer = server
+                unattendedControlActive = true
+                RigmeshInputAccessibilityService.remoteControlAllowed = true
+            } catch (e: Exception) {
+                try {
+                    server.close()
+                } catch (_: Exception) {
+                }
+                unattendedController = null
+                unattendedUdpServer = null
+                unattendedControlActive = false
+                emitStatus("Unattended UDP host bind failed: ${PrivacySanitizer.sanitizeString(e.message ?: "error")}")
+            }
+        }
+    }
+
+    private fun stopUnattendedUdpHost(clearRemoteControlFlag: Boolean) {
+        synchronized(udpLock) {
+            try {
+                unattendedController?.clearAll()
+            } catch (_: Exception) {
+            }
+            unattendedController = null
+            try {
+                unattendedUdpServer?.close()
+            } catch (_: Exception) {
+            }
+            unattendedUdpServer = null
+            unattendedControlActive = false
+            if (clearRemoteControlFlag && !RigmeshHostStreamService.isSharing) {
+                RigmeshInputAccessibilityService.remoteControlAllowed = false
+            }
+        }
+    }
+
+    private fun releaseUnattendedUdpHostSync() {
+        stopUnattendedUdpHost(clearRemoteControlFlag = false)
+    }
+
     private fun ensureDiscoveryResponder(store: PersistentNodeStore): LanPairingResponder? {
         val existing = lanResponder
         if (existing != null && existing.isRunning) {
@@ -237,6 +430,7 @@ class RigmeshNodeService : Service() {
             offeredScopes = LanPairingCrypto.DEFAULT_HOST_SCOPES,
             onPeerPaired = { peer, endpoint -> handlePeerPaired(store, peer, endpoint) },
             onWindowChanged = { window -> handlePairingWindowChanged(window) },
+            discoveryPolicyProvider = { store.loadAppPrefs().discoveryPolicy },
         )
         acquireMulticastLock()
         return try {
@@ -268,6 +462,9 @@ class RigmeshNodeService : Service() {
             }
         }
         restartWorkerOnLanIfNeeded(store)
+        if (store.loadAppPrefs().unattendedRemoteControl && !screenShareActive) {
+            ensureUnattendedUdpHost(store)
+        }
         emitStatus("Paired with ${peer.label} via LAN PIN.")
         updateHostNotification()
         mainHandler.post {
@@ -310,7 +507,7 @@ class RigmeshNodeService : Service() {
                 emitStatus("Pairing PIN open (${status.formattedPin}) on UDP :${responder.boundPort}.")
             } else {
                 stopPairingExpiryMonitor()
-                if (!workerEnabled && !screenShareActive) {
+                if (!workerEnabled && !screenShareActive && !unattendedControlActive) {
                     mainHandler.post {
                         if (!shouldKeepServiceAlive()) {
                             shutdownAll("Pairing window expired.")
@@ -376,6 +573,10 @@ class RigmeshNodeService : Service() {
                 "Pairing PIN: ${window.formattedPin} • Discoverable on UDP :$discPort"
             workerEnabled && screenShareActive ->
                 "Worker TCP :${workerServer?.boundPort ?: 0} & screen share active • UDP :$discPort"
+            unattendedControlActive && workerEnabled ->
+                "Worker & unattended touch host active (UDP :${RigmeshHostStreamService.HOST_UDP_PORT})"
+            unattendedControlActive ->
+                "Unattended remote touch host active (UDP :${RigmeshHostStreamService.HOST_UDP_PORT})"
             workerEnabled ->
                 "Worker listener active • Discoverable on UDP :$discPort"
             screenShareActive ->
@@ -447,6 +648,8 @@ class RigmeshNodeService : Service() {
             workerLanBound = workerLanBound,
             discoveryPort = lanResponder?.boundPort ?: 0,
             screenShareActive = screenShareActive,
+            unattendedControlActive = unattendedControlActive,
+            discoveryPolicy = discoveryPolicy,
             pairing = lanResponder?.activePairingStatus() ?: LanPairingWindowStatus(false, null, 0, 0, 0L),
             statusMessage = message,
         )
@@ -583,6 +786,7 @@ class RigmeshNodeService : Service() {
         screenShareActive = false
         isWorkerEnabled = false
         isRunning = false
+        stopUnattendedUdpHost(clearRemoteControlFlag = true)
         stopWorker()
         stopDiscoveryResponder()
         try {
@@ -593,6 +797,9 @@ class RigmeshNodeService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         shutdownAll("Host service stopped.")
         super.onDestroy()
     }
@@ -605,18 +812,28 @@ class RigmeshNodeService : Service() {
         const val ACTION_OPEN_PAIRING = "org.valgorithms.rigmesh.action.OPEN_PAIRING"
         const val ACTION_CLOSE_PAIRING = "org.valgorithms.rigmesh.action.CLOSE_PAIRING"
         const val ACTION_SET_SCREEN_HOST = "org.valgorithms.rigmesh.action.SET_SCREEN_HOST"
+        const val ACTION_RESTORE_SAVED_STATE = "org.valgorithms.rigmesh.action.RESTORE_SAVED_STATE"
+        const val ACTION_APPLY_PREFS = "org.valgorithms.rigmesh.action.APPLY_PREFS"
+        const val ACTION_SET_UNATTENDED_CONTROL = "org.valgorithms.rigmesh.action.SET_UNATTENDED_CONTROL"
         const val EXTRA_TTL_SECONDS = "ttl_seconds"
         const val EXTRA_SCREEN_SHARE_ACTIVE = "screen_share_active"
+        const val EXTRA_ENABLED = "enabled"
         const val DEFAULT_SERVICE_PORT = 45120
         private const val HOST_CHANNEL_ID = "rigmesh_host_discovery"
         private const val HOST_NOTIFICATION_ID = 45123
         private const val UPDATE_CHANNEL_ID = "rigmesh_updates"
         private const val UPDATE_NOTIFICATION_ID = 45122
 
+        @Volatile private var activeInstance: RigmeshNodeService? = null
         @Volatile var isRunning: Boolean = false
         @Volatile var isWorkerEnabled: Boolean = false
         @Volatile var currentStatus: HostNodeStatus = HostNodeStatus()
         @Volatile var stateListener: ((HostNodeStatus) -> Unit)? = null
         @Volatile var onPeerPairedListener: ((String, String?) -> Unit)? = null
+
+        @Synchronized
+        fun releaseUnattendedUdpHostForScreenShare() {
+            activeInstance?.releaseUnattendedUdpHostSync()
+        }
     }
 }

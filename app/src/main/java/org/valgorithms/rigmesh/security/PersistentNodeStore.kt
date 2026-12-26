@@ -6,6 +6,33 @@ import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 
+enum class DiscoveryPolicy(val wireValue: String) {
+    OFF("off"),
+    PAIRED_ONLY("paired_only"),
+    LAN_ALL("lan_all");
+
+    companion object {
+        fun fromWire(raw: String?): DiscoveryPolicy = when (raw?.trim()?.lowercase()) {
+            "off" -> OFF
+            "paired_only" -> PAIRED_ONLY
+            "all", "lan_all" -> LAN_ALL
+            else -> LAN_ALL
+        }
+    }
+}
+
+data class AndroidAppPrefs(
+    val discoveryPolicy: DiscoveryPolicy = DiscoveryPolicy.LAN_ALL,
+    val autoRefreshLanEndpoints: Boolean = true,
+    val autoReconnectEnabled: Boolean = false,
+    val autoReconnectPeerId: String = "",
+    val lastConnectedPeerId: String = "",
+    val rememberedWorkerEnabled: Boolean = false,
+    val startHostOnBoot: Boolean = false,
+    val unattendedRemoteControl: Boolean = false,
+    val preferredScaleMode: String = "fit",
+)
+
 /**
  * Persists DeviceIdentity and TrustStore in an app-private directory (filesDir on Android).
  * Secret keys are written with owner-only file permissions best-effort and are never logged.
@@ -15,6 +42,7 @@ class PersistentNodeStore(private val baseDir: File) {
     private val trustFile = File(baseDir, "trust_store.json")
     private val endpointsFile = File(baseDir, "endpoints.json")
     private val updaterPrefsFile = File(baseDir, "updater_prefs.json")
+    private val appPrefsFile = File(baseDir, "app_prefs.json")
 
     fun loadOrCreateIdentity(): DeviceIdentity {
         if (identityFile.isFile) {
@@ -134,7 +162,7 @@ class PersistentNodeStore(private val baseDir: File) {
         }
     }
 
-    fun savePeerEndpoint(peerId: String, endpoint: String) {
+    fun savePeerEndpoint(peerId: String, endpoint: String, updateLastHost: Boolean = true) {
         val cleanPeerId = peerId.trim()
         val cleanEndpoint = normalizeEndpoint(endpoint)
         if (cleanPeerId.isEmpty() || cleanEndpoint.isEmpty()) {
@@ -146,7 +174,9 @@ class PersistentNodeStore(private val baseDir: File) {
         epObj.put(cleanPeerId, cleanEndpoint)
         root.put("schema", "rigmesh.endpoints.v1")
         root.put("endpoints", epObj)
-        root.put("last_host_endpoint", cleanEndpoint)
+        if (updateLastHost) {
+            root.put("last_host_endpoint", cleanEndpoint)
+        }
         writePrivateText(endpointsFile, root.toString(2))
     }
 
@@ -175,6 +205,53 @@ class PersistentNodeStore(private val baseDir: File) {
         }
         root.put("last_host_endpoint", cleanEndpoint)
         writePrivateText(endpointsFile, root.toString(2))
+    }
+
+    fun loadAppPrefs(): AndroidAppPrefs {
+        if (!appPrefsFile.isFile) {
+            return AndroidAppPrefs()
+        }
+        return try {
+            val obj = JSONObject(appPrefsFile.readText(StandardCharsets.UTF_8))
+            val scaleRaw = obj.optString("preferred_scale_mode", "fit").trim().lowercase()
+            val scaleMode = if (scaleRaw == "fill") "fill" else "fit"
+            AndroidAppPrefs(
+                discoveryPolicy = DiscoveryPolicy.fromWire(obj.optString("discovery_policy", DiscoveryPolicy.LAN_ALL.wireValue)),
+                autoRefreshLanEndpoints = obj.optBoolean("auto_refresh_lan_endpoints", true),
+                autoReconnectEnabled = obj.optBoolean("auto_reconnect_enabled", false),
+                autoReconnectPeerId = obj.optString("auto_reconnect_peer_id", "").trim().take(64),
+                lastConnectedPeerId = obj.optString("last_connected_peer_id", "").trim().take(64),
+                rememberedWorkerEnabled = obj.optBoolean("remembered_worker_enabled", false),
+                startHostOnBoot = obj.optBoolean("start_host_on_boot", false),
+                unattendedRemoteControl = obj.optBoolean("unattended_remote_control", false),
+                preferredScaleMode = scaleMode,
+            )
+        } catch (_: Exception) {
+            AndroidAppPrefs()
+        }
+    }
+
+    fun saveAppPrefs(prefs: AndroidAppPrefs) {
+        ensurePrivateDir()
+        val scaleMode = if (prefs.preferredScaleMode.trim().lowercase() == "fill") "fill" else "fit"
+        val root = JSONObject()
+            .put("schema", "rigmesh.android_app_prefs.v1")
+            .put("discovery_policy", prefs.discoveryPolicy.wireValue)
+            .put("auto_refresh_lan_endpoints", prefs.autoRefreshLanEndpoints)
+            .put("auto_reconnect_enabled", prefs.autoReconnectEnabled)
+            .put("auto_reconnect_peer_id", prefs.autoReconnectPeerId.trim().take(64))
+            .put("last_connected_peer_id", prefs.lastConnectedPeerId.trim().take(64))
+            .put("remembered_worker_enabled", prefs.rememberedWorkerEnabled)
+            .put("start_host_on_boot", prefs.startHostOnBoot)
+            .put("unattended_remote_control", prefs.unattendedRemoteControl)
+            .put("preferred_scale_mode", scaleMode)
+        writePrivateText(appPrefsFile, root.toString(2))
+    }
+
+    fun updateAppPrefs(transform: (AndroidAppPrefs) -> AndroidAppPrefs): AndroidAppPrefs {
+        val next = transform(loadAppPrefs())
+        saveAppPrefs(next)
+        return next
     }
 
     private fun loadEndpointsRoot(): JSONObject {
