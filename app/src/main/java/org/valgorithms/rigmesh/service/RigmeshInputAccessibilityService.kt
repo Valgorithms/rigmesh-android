@@ -15,9 +15,7 @@ import org.json.JSONObject
 import org.valgorithms.rigmesh.peripherals.AndroidGlobalAction
 import org.valgorithms.rigmesh.peripherals.TranslatedAndroidAction
 import java.io.ByteArrayOutputStream
-import java.util.ArrayDeque
 import java.util.Base64
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
@@ -29,7 +27,7 @@ import kotlin.math.roundToInt
  */
 class RigmeshInputAccessibilityService : AccessibilityService() {
 
-    private val cachedNodes = ConcurrentHashMap<String, AccessibilityNodeInfo>()
+    @Volatile private var cachedNodes: Map<String, AccessibilityNodeInfo> = emptyMap()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -41,15 +39,26 @@ class RigmeshInputAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        cachedNodes.clear()
+        cachedNodes = emptyMap()
     }
 
     override fun onDestroy() {
-        cachedNodes.clear()
+        cachedNodes = emptyMap()
         if (instance === this) {
             instance = null
         }
         super.onDestroy()
+    }
+
+    private fun clearAccessibilityCacheIfSupported(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return false
+        }
+        return try {
+            clearCache()
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     fun executeAction(action: TranslatedAndroidAction): Boolean {
@@ -72,7 +81,16 @@ class RigmeshInputAccessibilityService : AccessibilityService() {
                         action.durationMs.coerceIn(45L, 1200L),
                     )
                     val gesture = GestureDescription.Builder().addStroke(stroke).build()
-                    dispatchGesture(gesture, null, null)
+                    val callback = object : GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            clearAccessibilityCacheIfSupported()
+                        }
+
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            clearAccessibilityCacheIfSupported()
+                        }
+                    }
+                    dispatchGesture(gesture, callback, null)
                 }
             }
             is TranslatedAndroidAction.GlobalNav -> {
@@ -81,7 +99,9 @@ class RigmeshInputAccessibilityService : AccessibilityService() {
                     AndroidGlobalAction.HOME -> GLOBAL_ACTION_HOME
                     AndroidGlobalAction.RECENTS -> GLOBAL_ACTION_RECENTS
                 }
-                performGlobalAction(globalId)
+                performGlobalAction(globalId).also { ok ->
+                    if (ok) clearAccessibilityCacheIfSupported()
+                }
             }
             TranslatedAndroidAction.ReleaseAll -> true
         }
@@ -99,58 +119,67 @@ class RigmeshInputAccessibilityService : AccessibilityService() {
             "quick_settings" -> GLOBAL_ACTION_QUICK_SETTINGS
             else -> return false
         }
-        return performGlobalAction(globalId)
+        return performGlobalAction(globalId).also { ok ->
+            if (ok) clearAccessibilityCacheIfSupported()
+        }
     }
 
     fun captureUiTree(maxNodes: Int = 150, includeInvisible: Boolean = false): JSONObject {
         if (!uiTreeAllowed) {
             return JSONObject().put("ok", false).put("agent_error", "UI tree inspection is disabled on this device.")
         }
-        val root = rootInActiveWindow
-            ?: return JSONObject().put("ok", false).put("agent_error", "No active window available for UI inspection.")
 
-        val clampedMax = maxNodes.coerceIn(10, 500)
-        cachedNodes.clear()
         val nodesJson = JSONArray()
-        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
-        queue.add(root to 0)
-        var nextIdx = 0
         val rect = Rect()
+        val result = UiTreeRefreshStrategy.collectFreshNodes(
+            maxNodes = maxNodes,
+            includeInvisible = includeInvisible,
+            clearCache = ::clearAccessibilityCacheIfSupported,
+            readRoot = { rootInActiveWindow },
+            refreshNode = { node ->
+                try {
+                    node.refresh()
+                } catch (_: Throwable) {
+                    false
+                }
+            },
+            isVisible = { node -> node.isVisibleToUser },
+            childrenOf = { node ->
+                val childCount = node.childCount
+                val children = ArrayList<AccessibilityNodeInfo>(childCount)
+                for (i in 0 until childCount) {
+                    node.getChild(i)?.let(children::add)
+                }
+                children
+            },
+            onNodeAccepted = { nodeId, node, depth ->
+                node.getBoundsInScreen(rect)
+                val boundsArr = JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom)
 
-        while (queue.isNotEmpty() && nodesJson.length() < clampedMax) {
-            val (node, depth) = queue.removeFirst()
-            if (!includeInvisible && !node.isVisibleToUser) {
-                continue
-            }
-            val nodeId = "n$nextIdx"
-            nextIdx++
-            cachedNodes[nodeId] = node
-            node.getBoundsInScreen(rect)
-            val boundsArr = JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom)
-
-            nodesJson.put(
-                JSONObject()
-                    .put("node_id", nodeId)
-                    .put("depth", depth)
-                    .put("class", node.className?.toString().orEmpty())
-                    .put("view_id", node.viewIdResourceName.orEmpty())
-                    .put("text", node.text?.toString()?.take(160).orEmpty())
-                    .put("content_desc", node.contentDescription?.toString()?.take(160).orEmpty())
-                    .put("bounds", boundsArr)
-                    .put("clickable", node.isClickable)
-                    .put("editable", node.isEditable)
-                    .put("scrollable", node.isScrollable)
-                    .put("enabled", node.isEnabled)
-                    .put("focused", node.isFocused)
-                    .put("selected", node.isSelected),
-            )
-
-            val childCount = node.childCount
-            for (i in 0 until childCount) {
-                val child = node.getChild(i) ?: continue
-                queue.add(child to (depth + 1))
-            }
+                nodesJson.put(
+                    JSONObject()
+                        .put("node_id", nodeId)
+                        .put("depth", depth)
+                        .put("class", node.className?.toString().orEmpty())
+                        .put("view_id", node.viewIdResourceName.orEmpty())
+                        .put("text", node.text?.toString()?.take(160).orEmpty())
+                        .put("content_desc", node.contentDescription?.toString()?.take(160).orEmpty())
+                        .put("bounds", boundsArr)
+                        .put("clickable", node.isClickable)
+                        .put("editable", node.isEditable)
+                        .put("scrollable", node.isScrollable)
+                        .put("enabled", node.isEnabled)
+                        .put("focused", node.isFocused)
+                        .put("selected", node.isSelected),
+                )
+            },
+        ) ?: run {
+            cachedNodes = emptyMap()
+            return JSONObject().put("ok", false).put("agent_error", "No active window available for UI inspection.")
         }
+
+        val (root, freshNodes) = result
+        cachedNodes = freshNodes
 
         return JSONObject()
             .put("ok", true)
@@ -164,32 +193,55 @@ class RigmeshInputAccessibilityService : AccessibilityService() {
         if (!uiTreeAllowed || (!remoteControlAllowed && !agentControlAllowed)) {
             return false
         }
-        val node = cachedNodes[nodeId] ?: return false
-        return when (action.trim().lowercase()) {
-            "click" -> node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            "long_click" -> node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)
-            "scroll_forward" -> node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
-            "scroll_backward" -> node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
-            "focus" -> node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            "set_text" -> {
-                val bundle = Bundle().apply {
-                    putCharSequence(
-                        AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                        text.orEmpty(),
-                    )
+        return UiTreeRefreshStrategy.performFreshNodeAction(
+            nodes = cachedNodes,
+            nodeId = nodeId,
+            refreshNode = { node ->
+                try {
+                    node.refresh()
+                } catch (_: Throwable) {
+                    false
                 }
-                node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundle)
-            }
-            else -> false
-        }
+            },
+            executeAction = { node ->
+                when (action.trim().lowercase()) {
+                    "click" -> node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    "long_click" -> node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)
+                    "scroll_forward" -> node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                    "scroll_backward" -> node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
+                    "focus" -> node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                    "set_text" -> {
+                        val bundle = Bundle().apply {
+                            putCharSequence(
+                                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                                text.orEmpty(),
+                            )
+                        }
+                        node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundle)
+                    }
+                    else -> false
+                }
+            },
+            clearCache = ::clearAccessibilityCacheIfSupported,
+        )
     }
 
     fun typeTextIntoFocusedField(text: String): Boolean {
         if (!remoteControlAllowed && !agentControlAllowed) {
             return false
         }
-        val root = rootInActiveWindow ?: return false
+        clearAccessibilityCacheIfSupported()
+        var root = rootInActiveWindow ?: return false
+        if (!try { root.refresh() } catch (_: Throwable) { false }) {
+            root = rootInActiveWindow ?: return false
+            if (!try { root.refresh() } catch (_: Throwable) { false }) {
+                return false
+            }
+        }
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        if (!try { focused.refresh() } catch (_: Throwable) { false }) {
+            return false
+        }
         val existing = focused.text?.toString().orEmpty()
         val combined = if (existing.isNotEmpty() && focused.isEditable) existing + text else text
         val bundle = Bundle().apply {
@@ -198,7 +250,9 @@ class RigmeshInputAccessibilityService : AccessibilityService() {
                 combined,
             )
         }
-        return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundle)
+        return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundle).also { ok ->
+            if (ok) clearAccessibilityCacheIfSupported()
+        }
     }
 
     fun takeAccessibilityScreenshot(maxWidth: Int = 1080, quality: Int = 75, timeoutMs: Long = 4000L): JSONObject {
