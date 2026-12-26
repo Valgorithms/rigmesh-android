@@ -14,6 +14,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
@@ -43,6 +44,14 @@ data class LanPairingResult(
     val hostOsEnv: String,
 )
 
+data class LanPairingWindowStatus(
+    val open: Boolean,
+    val formattedPin: String?,
+    val remainingSeconds: Int,
+    val attemptsLeft: Int,
+    val expiresAtUnix: Long,
+)
+
 /**
  * RMLP v1 wire protocol and crypto primitives matching PHP `LanPairingService` byte-for-byte.
  */
@@ -53,9 +62,23 @@ object LanPairingCrypto {
     const val MAX_PACKET_BYTES = 4096
     const val PBKDF2_ITERATIONS = 50_000
     const val MAX_PIN_ATTEMPTS = 5
+    const val DEFAULT_WINDOW_SECONDS = 300L
     const val CHALLENGE_TTL_SECONDS = 30L
+    const val MAX_PENDING_CHALLENGES = 16
+
+    val DEFAULT_HOST_SCOPES: List<String> = listOf(
+        "compute",
+        "input_gamepad",
+        "input_keyboard",
+        "input_pointer",
+        "observe",
+        "stream_view",
+    )
 
     private val PIN_DIGITS_REGEX = Regex("^[0-9]{6}$")
+
+    fun generatePin(rng: SecureRandom = SecureRandom()): String =
+        "%06d".format(rng.nextInt(1_000_000))
 
     fun normalizePin(pin: String): String {
         val clean = pin.replace(Regex("[\\s-]+"), "")
@@ -611,56 +634,169 @@ object LanPairingClient {
 }
 
 /**
- * Loopback RMLP v1 responder used by offline JUnit tests to verify discovery, mutual pairing, and 5-attempt lockout.
+ * Production thread-safe RMLP v1 UDP discovery and 6-digit PIN pairing responder.
+ * Binds UDP 0.0.0.0:45121 when started by `RigmeshNodeService`, answering `discover_probe`
+ * packets and enforcing the 5-attempt lockout, 30s single-use challenges, and strict Ed25519
+ * verification matching PHP `LanPairingService`.
  */
-class LanPairingLoopbackResponder(
+open class LanPairingResponder(
     private val identity: DeviceIdentity,
-    private val trustStore: TrustStore,
-    private val label: String = "desktop-rig",
-    private val osEnv: String = "windows",
-    private val servicePort: Int = 45120,
-    private val offeredScopes: List<String> = listOf("compute", "observe", "stream_view"),
+    private val trustStoreProvider: () -> TrustStore,
+    label: String = "android-phone",
+    private val osEnv: String = "android",
+    private val servicePortProvider: () -> Int = { 45120 },
+    offeredScopes: List<String> = LanPairingCrypto.DEFAULT_HOST_SCOPES,
+    private val onPeerPaired: ((TrustedPeer, String?) -> Unit)? = null,
+    private val onWindowChanged: ((LanPairingWindowStatus) -> Unit)? = null,
 ) : Closeable {
+    constructor(
+        identity: DeviceIdentity,
+        trustStore: TrustStore,
+        label: String = "desktop-rig",
+        osEnv: String = "windows",
+        servicePort: Int = 45120,
+        offeredScopes: List<String> = listOf("compute", "observe", "stream_view"),
+    ) : this(
+        identity = identity,
+        trustStoreProvider = { trustStore },
+        label = label,
+        osEnv = osEnv,
+        servicePortProvider = { servicePort },
+        offeredScopes = offeredScopes,
+    )
+
     private data class PendingChallenge(
         val clientPeerId: String,
         val clientPublicKey: ByteArray,
         val clientLabel: String,
+        val clientServicePort: Int,
         val clientScopes: Set<String>,
         val pairKey: ByteArray,
         val expiresAtUnix: Long,
     )
 
+    private val wireLabel: String = LanPairingCrypto.sanitizeWireLabel(label)
+    private val normHostScopes: List<String> = LanPairingCrypto.normalizeScopes(offeredScopes)
+        .ifEmpty { listOf("compute", "observe") }
     private val rng = SecureRandom()
     private val running = AtomicBoolean(false)
-    private val pending = ConcurrentHashMap<String, PendingChallenge>()
+    private val stateLock = Any()
+    private val pending = LinkedHashMap<String, PendingChallenge>()
     private var activePin: String? = null
     private var expiresAtUnix: Long = 0L
     private var attemptsLeft: Int = 0
-    private var socket: DatagramSocket? = null
+    @Volatile private var socket: DatagramSocket? = null
 
     val boundPort: Int
         get() = socket?.localPort ?: 0
 
-    fun isPairingOpen(nowUnix: Long = System.currentTimeMillis() / 1000L): Boolean {
-        if (activePin == null) return false
+    val isRunning: Boolean
+        get() = running.get()
+
+    private fun currentServicePort(): Int {
+        val p = servicePortProvider()
+        return if (p in 1..65535) p else 45120
+    }
+
+    private fun closedWindowStatus(): LanPairingWindowStatus = LanPairingWindowStatus(
+        open = false,
+        formattedPin = null,
+        remainingSeconds = 0,
+        attemptsLeft = 0,
+        expiresAtUnix = 0L,
+    )
+
+    private fun snapshotLocked(nowUnix: Long): Pair<LanPairingWindowStatus, Boolean> {
+        val pin = activePin ?: return closedWindowStatus() to false
         if (nowUnix >= expiresAtUnix || attemptsLeft <= 0) {
             activePin = null
+            expiresAtUnix = 0L
+            attemptsLeft = 0
             pending.clear()
-            return false
+            return closedWindowStatus() to true
         }
-        return true
+        val remaining = (expiresAtUnix - nowUnix).toInt().coerceAtLeast(0)
+        return LanPairingWindowStatus(
+            open = true,
+            formattedPin = LanPairingCrypto.formatPin(pin),
+            remainingSeconds = remaining,
+            attemptsLeft = attemptsLeft,
+            expiresAtUnix = expiresAtUnix,
+        ) to false
     }
 
-    fun openPairingWindow(pin: String, ttlSeconds: Long = 300L, maxAttempts: Int = LanPairingCrypto.MAX_PIN_ATTEMPTS) {
-        activePin = LanPairingCrypto.normalizePin(pin)
-        expiresAtUnix = (System.currentTimeMillis() / 1000L) + ttlSeconds
-        attemptsLeft = maxAttempts.coerceAtLeast(1)
-        pending.clear()
+    private fun pruneExpiredLocked(nowUnix: Long) {
+        val it = pending.entries.iterator()
+        while (it.hasNext()) {
+            if (nowUnix > it.next().value.expiresAtUnix) {
+                it.remove()
+            }
+        }
     }
 
-    fun start(bindAddress: String = "127.0.0.1", port: Int = 0): Int {
-        check(running.compareAndSet(false, true)) { "Loopback responder already running." }
-        val sock = DatagramSocket(port, InetAddress.getByName(bindAddress))
+    fun activePairingStatus(nowUnix: Long = System.currentTimeMillis() / 1000L): LanPairingWindowStatus {
+        val (status, transitionedClosed) = synchronized(stateLock) {
+            snapshotLocked(nowUnix)
+        }
+        if (transitionedClosed) {
+            onWindowChanged?.invoke(status)
+        }
+        return status
+    }
+
+    fun isPairingOpen(nowUnix: Long = System.currentTimeMillis() / 1000L): Boolean =
+        activePairingStatus(nowUnix).open
+
+    fun openPairingWindow(
+        pin: String = LanPairingCrypto.generatePin(rng),
+        ttlSeconds: Long = LanPairingCrypto.DEFAULT_WINDOW_SECONDS,
+        maxAttempts: Int = LanPairingCrypto.MAX_PIN_ATTEMPTS,
+    ): LanPairingWindowStatus {
+        val normalized = LanPairingCrypto.normalizePin(pin)
+        val clampedTtl = ttlSeconds.coerceIn(1L, 3600L)
+        val now = System.currentTimeMillis() / 1000L
+        val status = synchronized(stateLock) {
+            activePin = normalized
+            expiresAtUnix = now + clampedTtl
+            attemptsLeft = maxAttempts.coerceAtLeast(1)
+            pending.clear()
+            snapshotLocked(now).first
+        }
+        onWindowChanged?.invoke(status)
+        return status
+    }
+
+    fun closePairingWindow(): LanPairingWindowStatus {
+        val closed = synchronized(stateLock) {
+            val wasOpen = activePin != null
+            activePin = null
+            expiresAtUnix = 0L
+            attemptsLeft = 0
+            pending.clear()
+            wasOpen
+        }
+        val status = closedWindowStatus()
+        if (closed) {
+            onWindowChanged?.invoke(status)
+        }
+        return status
+    }
+
+    fun start(
+        bindAddress: String = "0.0.0.0",
+        port: Int = LanPairingCrypto.DEFAULT_DISCOVERY_PORT,
+    ): Int {
+        check(running.compareAndSet(false, true)) { "LAN pairing responder already running." }
+        val sock = try {
+            DatagramSocket(null).apply {
+                reuseAddress = true
+                broadcast = true
+                bind(InetSocketAddress(InetAddress.getByName(bindAddress), port))
+            }
+        } catch (t: Throwable) {
+            running.set(false)
+            throw t
+        }
         socket = sock
         Thread({
             val buf = ByteArray(LanPairingCrypto.MAX_PACKET_BYTES)
@@ -668,47 +804,64 @@ class LanPairingLoopbackResponder(
                 try {
                     val pkt = DatagramPacket(buf, buf.size)
                     sock.receive(pkt)
-                    val reply = handlePacket(pkt.data, pkt.length) ?: continue
+                    val reply = handlePacket(pkt.data, pkt.length, pkt.address?.hostAddress) ?: continue
                     sock.send(DatagramPacket(reply, reply.size, pkt.address, pkt.port))
                 } catch (_: Exception) {
                     if (!running.get()) break
                 }
             }
-        }, "rigmesh-lan-pair-loopback").apply {
+        }, "rigmesh-lan-discovery").apply {
             isDaemon = true
             start()
         }
         return sock.localPort
     }
 
-    private fun handlePacket(raw: ByteArray, length: Int): ByteArray? {
+    internal fun handlePacket(raw: ByteArray, length: Int, sourceIp: String? = null): ByteArray? {
         val msg = LanPairingCrypto.decodePacket(raw, length) ?: return null
         val now = System.currentTimeMillis() / 1000L
         return when (msg.optString("type")) {
             "discover_probe" -> {
                 val nonceB64 = msg.optString("nonce_b64", "")
                 if (nonceB64.isEmpty() || msg.optString("peer_id") == identity.peerId) return null
-                val open = isPairingOpen(now)
-                val rem = if (open) (expiresAtUnix - now).toInt().coerceAtLeast(0) else 0
+                val status = activePairingStatus(now)
                 LanPairingCrypto.encodePacket(
-                    LanPairingCrypto.buildDiscoverAnnounce(identity, label, osEnv, servicePort, open, rem, nonceB64)
+                    LanPairingCrypto.buildDiscoverAnnounce(
+                        identity = identity,
+                        label = wireLabel,
+                        osEnv = osEnv,
+                        servicePort = currentServicePort(),
+                        pairingOpen = status.open,
+                        pairingExpiresInSec = status.remainingSeconds,
+                        nonceB64 = nonceB64,
+                    )
                 )
             }
             "pair_challenge_req" -> {
-                val pin = activePin
-                if (!isPairingOpen(now) || pin == null) return errorPacket("pairing_closed")
-                val cPeerId = msg.optString("client_peer_id", "")
-                val cPubB64 = msg.optString("client_public_key_b64", "")
+                val (pin, transitionedClosed) = synchronized(stateLock) {
+                    val (status, closedNow) = snapshotLocked(now)
+                    (if (status.open) activePin else null) to closedNow
+                }
+                if (transitionedClosed) {
+                    onWindowChanged?.invoke(closedWindowStatus())
+                }
+                if (pin == null) return errorPacket("pairing_closed")
+
+                val cPeerId = msg.optString("client_peer_id", "").trim()
+                val cPubB64 = msg.optString("client_public_key_b64", "").trim()
                 val cLabel = msg.optString("client_label", "")
                 val cOs = msg.optString("client_os_env", "")
-                val cPort = msg.optInt("client_service_port", 0)
-                val cNonceB64 = msg.optString("client_nonce_b64", "")
-                val cSigB64 = msg.optString("sig_b64", "")
+                val cPort = msg.optInt("client_service_port", -1)
+                val cNonceB64 = msg.optString("client_nonce_b64", "").trim()
+                val cSigB64 = msg.optString("sig_b64", "").trim()
                 val cScopesArr = msg.optJSONArray("client_scopes") ?: JSONArray()
                 val cScopes = LanPairingCrypto.normalizeScopes((0 until cScopesArr.length()).map { cScopesArr.optString(it) })
                 val cPub = LanPairingCrypto.decodeBase64Strict(cPubB64) ?: return errorPacket("invalid_signature")
                 val cNonce = LanPairingCrypto.decodeBase64Strict(cNonceB64) ?: return errorPacket("invalid_signature")
                 val cSig = LanPairingCrypto.decodeBase64Strict(cSigB64) ?: return errorPacket("invalid_signature")
+                if (cPeerId.isEmpty() || cPub.size != 32 || cNonce.size != 16 || cSig.size != 64 || cPort !in 0..65535) {
+                    return errorPacket("invalid_signature")
+                }
                 if (DeviceIdentity.peerIdFromPublicKey(cPub) != cPeerId) return errorPacket("invalid_signature")
                 val initTx = LanPairingCrypto.pairInitTranscript(cPeerId, cPubB64, cLabel, cOs, cPort, cScopes, cNonceB64)
                 if (!DeviceIdentity.verify(initTx, cSig, cPub)) return errorPacket("invalid_signature")
@@ -718,18 +871,37 @@ class LanPairingLoopbackResponder(
                 val hNonce = ByteArray(16).also { rng.nextBytes(it) }
                 val hNonceB64 = Base64.getEncoder().encodeToString(hNonce)
                 val hPubB64 = Base64.getEncoder().encodeToString(identity.publicKey)
-                val normHostScopes = LanPairingCrypto.normalizeScopes(offeredScopes)
                 val pairKey = LanPairingCrypto.derivePairKey(pin, cPeerId, identity.peerId, cNonce, hNonce)
-                pending[chalId] = PendingChallenge(
-                    clientPeerId = cPeerId,
-                    clientPublicKey = cPub,
-                    clientLabel = LanPairingCrypto.sanitizeWireLabel(cLabel),
-                    clientScopes = cScopes.toSet().ifEmpty { setOf("observe", "compute") },
-                    pairKey = pairKey,
-                    expiresAtUnix = now + LanPairingCrypto.CHALLENGE_TTL_SECONDS,
-                )
+                val svcPort = currentServicePort()
+
+                val challengeStored = synchronized(stateLock) {
+                    val (status, closedNow) = snapshotLocked(now)
+                    if (!status.open || activePin != pin) {
+                        return@synchronized Pair(false, closedNow)
+                    }
+                    pruneExpiredLocked(now)
+                    while (pending.size >= LanPairingCrypto.MAX_PENDING_CHALLENGES) {
+                        val oldestKey = pending.entries.firstOrNull()?.key ?: break
+                        pending.remove(oldestKey)
+                    }
+                    pending[chalId] = PendingChallenge(
+                        clientPeerId = cPeerId,
+                        clientPublicKey = cPub,
+                        clientLabel = LanPairingCrypto.sanitizeWireLabel(cLabel),
+                        clientServicePort = cPort,
+                        clientScopes = cScopes.toSet().ifEmpty { setOf("observe", "compute") },
+                        pairKey = pairKey,
+                        expiresAtUnix = now + LanPairingCrypto.CHALLENGE_TTL_SECONDS,
+                    )
+                    Pair(true, false)
+                }
+                if (challengeStored.second) {
+                    onWindowChanged?.invoke(closedWindowStatus())
+                }
+                if (!challengeStored.first) return errorPacket("pairing_closed")
+
                 val chalTx = LanPairingCrypto.pairChallengeTranscript(
-                    chalId, identity.peerId, hPubB64, label, osEnv, servicePort, normHostScopes, hNonceB64, cNonceB64
+                    chalId, identity.peerId, hPubB64, wireLabel, osEnv, svcPort, normHostScopes, hNonceB64, cNonceB64
                 )
                 LanPairingCrypto.encodePacket(
                     JSONObject()
@@ -737,9 +909,9 @@ class LanPairingLoopbackResponder(
                         .put("challenge_id", chalId)
                         .put("host_peer_id", identity.peerId)
                         .put("host_public_key_b64", hPubB64)
-                        .put("host_label", label)
+                        .put("host_label", wireLabel)
                         .put("host_os_env", osEnv)
-                        .put("host_service_port", servicePort)
+                        .put("host_service_port", svcPort)
                         .put("host_scopes", JSONArray(normHostScopes))
                         .put("host_nonce_b64", hNonceB64)
                         .put("client_nonce_b64", cNonceB64)
@@ -747,29 +919,64 @@ class LanPairingLoopbackResponder(
                 )
             }
             "pair_confirm_req" -> {
-                if (!isPairingOpen(now)) return errorPacket("pairing_closed")
-                val chalId = msg.optString("challenge_id", "")
-                val chal = pending.remove(chalId) ?: return errorPacket("challenge_expired")
-                if (now > chal.expiresAtUnix) return errorPacket("challenge_expired")
-                val cPeerId = msg.optString("client_peer_id", "")
-                val cProofB64 = msg.optString("client_proof_b64", "")
-                val cSigB64 = msg.optString("sig_b64", "")
+                val chalId = msg.optString("challenge_id", "").trim()
+                val (openNow, transitionedClosed, chal) = synchronized(stateLock) {
+                    val (status, closedNow) = snapshotLocked(now)
+                    if (!status.open) {
+                        Triple(false, closedNow, null)
+                    } else {
+                        pruneExpiredLocked(now)
+                        Triple(true, false, pending.remove(chalId))
+                    }
+                }
+                if (transitionedClosed) {
+                    onWindowChanged?.invoke(closedWindowStatus())
+                }
+                if (!openNow) return errorPacket("pairing_closed")
+                if (chal == null || now > chal.expiresAtUnix) return errorPacket("challenge_expired")
+
+                val cPeerId = msg.optString("client_peer_id", "").trim()
+                val cProofB64 = msg.optString("client_proof_b64", "").trim()
+                val cSigB64 = msg.optString("sig_b64", "").trim()
                 val cProof = LanPairingCrypto.decodeBase64Strict(cProofB64) ?: return errorPacket("invalid_signature")
                 val cSig = LanPairingCrypto.decodeBase64Strict(cSigB64) ?: return errorPacket("invalid_signature")
-                if (cPeerId != chal.clientPeerId) return errorPacket("invalid_signature")
+                if (cProof.size != 32 || cSig.size != 64 || cPeerId != chal.clientPeerId) {
+                    return errorPacket("invalid_signature")
+                }
                 val confirmTx = LanPairingCrypto.pairConfirmTranscript(chalId, cPeerId, cProofB64)
                 if (!DeviceIdentity.verify(confirmTx, cSig, chal.clientPublicKey)) return errorPacket("invalid_signature")
+
                 val expected = LanPairingCrypto.computeClientProof(chal.pairKey, chalId, cPeerId, identity.peerId)
                 if (!MessageDigest.isEqual(expected, cProof)) {
-                    attemptsLeft = (attemptsLeft - 1).coerceAtLeast(0)
-                    if (attemptsLeft <= 0) {
-                        activePin = null
-                        pending.clear()
-                        return errorPacket("pairing_closed", 0)
+                    val (remaining, windowAfter) = synchronized(stateLock) {
+                        attemptsLeft = (attemptsLeft - 1).coerceAtLeast(0)
+                        if (attemptsLeft <= 0) {
+                            activePin = null
+                            expiresAtUnix = 0L
+                            pending.clear()
+                            0 to closedWindowStatus()
+                        } else {
+                            attemptsLeft to snapshotLocked(now).first
+                        }
                     }
-                    return errorPacket("invalid_pin", attemptsLeft)
+                    onWindowChanged?.invoke(windowAfter)
+                    return if (remaining <= 0) {
+                        errorPacket("pairing_closed", 0)
+                    } else {
+                        errorPacket("invalid_pin", remaining)
+                    }
                 }
-                trustStore.trust(TrustedPeer(cPeerId, chal.clientPublicKey, chal.clientLabel, chal.clientScopes))
+
+                val trustedPeer = TrustedPeer(cPeerId, chal.clientPublicKey, chal.clientLabel, chal.clientScopes)
+                trustStoreProvider().trust(trustedPeer)
+                val cleanIp = sourceIp?.trim()?.trim('[', ']').orEmpty()
+                val pairedEndpoint = if (cleanIp.isNotEmpty() && chal.clientServicePort in 1..65535) {
+                    if (cleanIp.contains(':')) "[$cleanIp]:${chal.clientServicePort}" else "$cleanIp:${chal.clientServicePort}"
+                } else {
+                    null
+                }
+                onPeerPaired?.invoke(trustedPeer, pairedEndpoint)
+
                 val hProofB64 = Base64.getEncoder().encodeToString(
                     LanPairingCrypto.computeHostProof(chal.pairKey, chalId, identity.peerId, cPeerId)
                 )
@@ -796,8 +1003,41 @@ class LanPairingLoopbackResponder(
 
     override fun close() {
         running.set(false)
-        pending.clear()
-        socket?.close()
+        val wasOpen = synchronized(stateLock) {
+            val open = activePin != null
+            activePin = null
+            expiresAtUnix = 0L
+            attemptsLeft = 0
+            pending.clear()
+            open
+        }
+        val sock = socket
         socket = null
+        try {
+            sock?.close()
+        } catch (_: Exception) {
+        }
+        if (wasOpen) {
+            onWindowChanged?.invoke(closedWindowStatus())
+        }
     }
 }
+
+/**
+ * Loopback RMLP v1 responder used by offline JUnit tests to verify discovery, mutual pairing, and 5-attempt lockout.
+ */
+class LanPairingLoopbackResponder(
+    identity: DeviceIdentity,
+    trustStore: TrustStore,
+    label: String = "desktop-rig",
+    osEnv: String = "windows",
+    servicePort: Int = 45120,
+    offeredScopes: List<String> = listOf("compute", "observe", "stream_view"),
+) : LanPairingResponder(
+    identity = identity,
+    trustStore = trustStore,
+    label = label,
+    osEnv = osEnv,
+    servicePort = servicePort,
+    offeredScopes = offeredScopes,
+)

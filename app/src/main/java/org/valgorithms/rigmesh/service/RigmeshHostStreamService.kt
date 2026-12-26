@@ -170,6 +170,16 @@ class RigmeshHostStreamService : Service() {
             screenEncoder = encoder
 
             isSharing = true
+            try {
+                androidx.core.content.ContextCompat.startForegroundService(
+                    this,
+                    Intent(this, RigmeshNodeService::class.java).apply {
+                        action = RigmeshNodeService.ACTION_SET_SCREEN_HOST
+                        putExtra(RigmeshNodeService.EXTRA_SCREEN_SHARE_ACTIVE, true)
+                    },
+                )
+            } catch (_: Exception) {
+            }
             val mode = if (RigmeshInputAccessibilityService.isEnabled) "Video + Touch" else "Video Only (enable Accessibility for touch)"
             notifyState(true, "Sharing ${captureSize.width}x${captureSize.height} on UDP :$boundPort ($mode)")
         } catch (t: Throwable) {
@@ -247,6 +257,17 @@ class RigmeshHostStreamService : Service() {
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Exception) {
+        }
+        if (RigmeshNodeService.isRunning) {
+            try {
+                startService(
+                    Intent(this, RigmeshNodeService::class.java).apply {
+                        action = RigmeshNodeService.ACTION_SET_SCREEN_HOST
+                        putExtra(RigmeshNodeService.EXTRA_SCREEN_SHARE_ACTIVE, false)
+                    },
+                )
+            } catch (_: Exception) {
+            }
         }
         notifyState(false, message)
     }
