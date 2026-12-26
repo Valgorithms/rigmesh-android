@@ -39,6 +39,7 @@ class RigmeshHostStreamService : Service() {
     private var screenEncoder: AndroidScreenEncoder? = null
     private var udpServer: AndroidUdpLoopbackServer? = null
     private var sessionController: AndroidHostSessionController? = null
+    private var powerLocks: HostPowerLocks? = null
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -105,6 +106,9 @@ class RigmeshHostStreamService : Service() {
                 ?: throw IllegalStateException("MediaProjection unavailable.")
             projection.registerCallback(projectionCallback, mainHandler)
             mediaProjection = projection
+
+            val locks = powerLocks ?: HostPowerLocks.fromContext(applicationContext).also { powerLocks = it }
+            powerLockState = locks.acquire()
 
             val metrics = resources.displayMetrics
             val (physW, physH) = realDisplaySize()
@@ -182,7 +186,10 @@ class RigmeshHostStreamService : Service() {
             } catch (_: Exception) {
             }
             val mode = if (RigmeshInputAccessibilityService.isEnabled) "Video + Touch" else "Video Only (enable Accessibility for touch)"
-            notifyState(true, "Sharing ${captureSize.width}x${captureSize.height} on UDP :$boundPort ($mode)")
+            notifyState(
+                true,
+                "Sharing ${captureSize.width}x${captureSize.height} on UDP :$boundPort ($mode, ${powerLockState.summaryLabel()})",
+            )
         } catch (t: Throwable) {
             stopHosting("Failed to start phone screen host: ${t.message ?: "error"}")
             stopSelf()
@@ -231,37 +238,49 @@ class RigmeshHostStreamService : Service() {
         }
     }
 
+    private fun releasePowerLocks() {
+        try {
+            powerLockState = powerLocks?.release() ?: PowerLockState()
+        } catch (_: Throwable) {
+            powerLockState = PowerLockState()
+        }
+    }
+
     private fun stopHosting(message: String) {
-        val keepUnattended = try {
-            PersistentNodeStore(filesDir).loadAppPrefs().unattendedRemoteControl
-        } catch (_: Exception) {
-            false
-        }
-        if (!keepUnattended) {
-            RigmeshInputAccessibilityService.remoteControlAllowed = false
-        }
-        isSharing = false
-        sessionController?.clearAll()
-        sessionController = null
         try {
-            screenEncoder?.stop()
-        } catch (_: Exception) {
+            val keepUnattended = try {
+                PersistentNodeStore(filesDir).loadAppPrefs().unattendedRemoteControl
+            } catch (_: Exception) {
+                false
+            }
+            if (!keepUnattended) {
+                RigmeshInputAccessibilityService.remoteControlAllowed = false
+            }
+            isSharing = false
+            sessionController?.clearAll()
+            sessionController = null
+            try {
+                screenEncoder?.stop()
+            } catch (_: Exception) {
+            }
+            screenEncoder = null
+            try {
+                mediaProjection?.unregisterCallback(projectionCallback)
+            } catch (_: Exception) {
+            }
+            try {
+                mediaProjection?.stop()
+            } catch (_: Exception) {
+            }
+            mediaProjection = null
+            try {
+                udpServer?.close()
+            } catch (_: Exception) {
+            }
+            udpServer = null
+        } finally {
+            releasePowerLocks()
         }
-        screenEncoder = null
-        try {
-            mediaProjection?.unregisterCallback(projectionCallback)
-        } catch (_: Exception) {
-        }
-        try {
-            mediaProjection?.stop()
-        } catch (_: Exception) {
-        }
-        mediaProjection = null
-        try {
-            udpServer?.close()
-        } catch (_: Exception) {
-        }
-        udpServer = null
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Exception) {
@@ -287,8 +306,13 @@ class RigmeshHostStreamService : Service() {
     }
 
     override fun onDestroy() {
-        stopHosting("Phone screen sharing stopped.")
-        super.onDestroy()
+        try {
+            stopHosting("Phone screen sharing stopped.")
+        } finally {
+            releasePowerLocks()
+            powerLocks = null
+            super.onDestroy()
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -303,6 +327,7 @@ class RigmeshHostStreamService : Service() {
         private const val NOTIFICATION_ID = 45121
 
         @Volatile var isSharing: Boolean = false
+        @Volatile var powerLockState: PowerLockState = PowerLockState()
         @Volatile var onStateChanged: ((Boolean, String) -> Unit)? = null
 
         fun defaultHostSharePolicy(): MobileSharePolicy = MobileSharePolicy(

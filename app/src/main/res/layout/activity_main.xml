@@ -210,6 +210,35 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:text="@string/net_btn_vpn_start" />
+
+                <com.google.android.material.textfield.TextInputLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:hint="@string/net_lan_forward_hint">
+
+                    <com.google.android.material.textfield.TextInputEditText
+                        android:id="@+id/etLanForwardTarget"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:inputType="textUri" />
+                </com.google.android.material.textfield.TextInputLayout>
+
+                <Button
+                    android:id="@+id/btnLanForwardCheck"
+                    style="?attr/materialButtonOutlinedStyle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="@string/net_btn_lan_forward_check" />
+
+                <Button
+                    android:id="@+id/btnToggleLanForward"
+                    style="?attr/materialButtonOutlinedStyle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="@string/net_btn_lan_forward_start" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

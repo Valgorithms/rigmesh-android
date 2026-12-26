@@ -3,9 +3,12 @@ package org.valgorithms.rigmesh
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import org.valgorithms.rigmesh.network.LanForwardTarget
+import org.valgorithms.rigmesh.network.LocalTcpForwardServer
 import org.valgorithms.rigmesh.network.NetworkRouteKind
 import org.valgorithms.rigmesh.network.NetworkTunnelClient
 import org.valgorithms.rigmesh.network.TrafficProfile
@@ -16,6 +19,8 @@ import org.valgorithms.rigmesh.security.TrustStore
 import org.valgorithms.rigmesh.security.TrustedPeer
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.Base64
 
 /**
@@ -54,6 +59,8 @@ class CrossRuntimePhpInteropTest {
         val clientSeed = dec.decode(cfg.getString("client_seed_b64"))
         val clientPub = dec.decode(cfg.getString("client_pub_b64"))
         val tlsPort = cfg.getInt("tls_port")
+        val echoPort = cfg.getInt("echo_port")
+        val lanRouteId = cfg.optString("lan_route_id", "lan-echo")
 
         val clientIdentity = DeviceIdentity(clientPub, clientSeed)
         val serverPeerId = DeviceIdentity.peerIdFromPublicKey(serverPub)
@@ -116,6 +123,55 @@ class CrossRuntimePhpInteropTest {
             assertEquals(1, echoedPackets.size)
             assertArrayEquals(pubPkt, echoedPackets[0])
             vpnStream.close()
+
+            // 4a. Live LanForward stream by opaque route_id.
+            val lanRouteStream = client.openStream(NetworkRouteKind.LanForward, routeId = lanRouteId)
+            val lanPayload = "KOTLIN-PHP-LAN-FORWARD-ROUTE-".repeat(256).toByteArray()
+            lanRouteStream.write(lanPayload)
+            val lanRouteBuf = ByteArrayOutputStream(lanPayload.size)
+            while (lanRouteBuf.size() < lanPayload.size) {
+                val chunk = lanRouteStream.read(5_000L) ?: break
+                lanRouteBuf.write(chunk)
+            }
+            assertArrayEquals(lanPayload, lanRouteBuf.toByteArray())
+            lanRouteStream.close()
+
+            // 4b. Live LanForward by explicit host:port through loopback-only LocalTcpForwardServer.
+            val hostPortTarget = LanForwardTarget.HostPort("127.0.0.1", echoPort)
+            LocalTcpForwardServer(client, hostPortTarget, bindHost = "127.0.0.1", bindPort = 0).use { fwd ->
+                val localPort = fwd.start()
+                val tcpPayload = "KOTLIN-PHP-LAN-FORWARD-TCP-".repeat(256).toByteArray()
+                Socket().use { sock ->
+                    sock.soTimeout = 5_000
+                    sock.connect(InetSocketAddress("127.0.0.1", localPort), 2_000)
+                    sock.getOutputStream().write(tcpPayload)
+                    sock.getOutputStream().flush()
+                    val tcpBuf = ByteArrayOutputStream(tcpPayload.size)
+                    val tmp = ByteArray(4096)
+                    while (tcpBuf.size() < tcpPayload.size) {
+                        val n = sock.getInputStream().read(tmp)
+                        if (n < 0) break
+                        tcpBuf.write(tmp, 0, n)
+                    }
+                    assertArrayEquals(tcpPayload, tcpBuf.toByteArray())
+                }
+                val settleDeadline = System.currentTimeMillis() + 2_000L
+                while (fwd.activeConnections.get() > 0 && System.currentTimeMillis() < settleDeadline) {
+                    Thread.sleep(15L)
+                }
+                assertEquals(0, fwd.activeConnections.get())
+                assertEquals(tcpPayload.size.toLong(), fwd.totalBytesTx.get())
+                assertEquals(tcpPayload.size.toLong(), fwd.totalBytesRx.get())
+            }
+
+            // 4c. Negative control: disallowed LanForward target must be rejected with policy_denied.
+            val denied = assertThrows(SecurityException::class.java) {
+                client.openStream(NetworkRouteKind.LanForward, host = "10.0.0.5", port = 9100)
+            }
+            assertTrue(
+                "Expected policy_denied rejection, got '${denied.message}'",
+                denied.message?.lowercase()?.contains("policy_denied") == true,
+            )
         }
     }
 }

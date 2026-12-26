@@ -37,4 +37,8 @@
     <string name="net_btn_socks_stop">Stop Local SOCKS5 Exit Proxy</string>
     <string name="net_btn_vpn_start">Start Android VPN (Scoped Safe Test)</string>
     <string name="net_btn_vpn_stop">Stop Android VPN</string>
+    <string name="net_lan_forward_hint">LAN Forward Target (host:port or route_id)</string>
+    <string name="net_btn_lan_forward_check">Check LAN Forward Route</string>
+    <string name="net_btn_lan_forward_start">Start Local LAN Forward (:10809)</string>
+    <string name="net_btn_lan_forward_stop">Stop Local LAN Forward</string>
 </resources>

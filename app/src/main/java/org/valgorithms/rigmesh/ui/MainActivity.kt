@@ -56,7 +56,9 @@ import org.valgorithms.rigmesh.bsm.BsmOperatorClient
 import org.valgorithms.rigmesh.bsm.BsmPanelSnapshot
 import org.valgorithms.rigmesh.bsm.BsmRegionState
 import org.valgorithms.rigmesh.hardware.AndroidHardwareDiscovery
+import org.valgorithms.rigmesh.network.LanForwardTarget
 import org.valgorithms.rigmesh.network.LocalSocks5Server
+import org.valgorithms.rigmesh.network.LocalTcpForwardServer
 import org.valgorithms.rigmesh.network.NetworkRouteKind
 import org.valgorithms.rigmesh.network.NetworkTunnelClient
 import org.valgorithms.rigmesh.network.Socks5Codec
@@ -122,6 +124,10 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var activeUdpEndpoint: String? = null
     @Volatile private var activeProxyTunnelClient: NetworkTunnelClient? = null
     @Volatile private var activeSocksServer: LocalSocks5Server? = null
+    private val lanForwardLock = Any()
+    private val lanForwardGeneration = AtomicLong(0L)
+    @Volatile private var activeLanForwardTunnelClient: NetworkTunnelClient? = null
+    @Volatile private var activeLanForwardServer: LocalTcpForwardServer? = null
     @Volatile private var pendingVpnStart: Triple<String, Int, Boolean>? = null
     private val vpnStatusHistory = ArrayDeque<String>()
     @Volatile private var activePeripheralClient: PeripheralRemoteClient? = null
@@ -185,6 +191,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvNetStatus: TextView
     private lateinit var btnToggleSocksProxy: Button
     private lateinit var btnToggleVpn: Button
+    private lateinit var etLanForwardTarget: TextInputEditText
+    private lateinit var btnLanForwardCheck: Button
+    private lateinit var btnToggleLanForward: Button
     private lateinit var tvBsmStatus: TextView
     private lateinit var tvBsmHeadroom: TextView
     private lateinit var btnBsmRefresh: Button
@@ -284,6 +293,9 @@ class MainActivity : AppCompatActivity() {
         val btnNetSelfTest = findViewById<Button>(R.id.btnNetSelfTest)
         btnToggleSocksProxy = findViewById(R.id.btnToggleSocksProxy)
         btnToggleVpn = findViewById(R.id.btnToggleVpn)
+        etLanForwardTarget = findViewById(R.id.etLanForwardTarget)
+        btnLanForwardCheck = findViewById(R.id.btnLanForwardCheck)
+        btnToggleLanForward = findViewById(R.id.btnToggleLanForward)
         val btnRedeemInvite = findViewById<Button>(R.id.btnRedeemInvite)
         val btnConnectStream = findViewById<Button>(R.id.btnConnectStream)
         mainScrollView = findViewById(R.id.mainScrollView)
@@ -1499,7 +1511,7 @@ class MainActivity : AppCompatActivity() {
                 stopNetworkSessions()
                 runOnUiThread {
                     tvStream.text = "Disconnected and sent release-all."
-                    refreshNetworkUi("Network tunnel, proxy, and VPN stopped.")
+                    refreshNetworkUi("Network tunnel, proxy, LAN forward, and VPN stopped.")
                 }
             }.start()
         }
@@ -1546,9 +1558,17 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             btnNetSelfTest.isEnabled = false
+            val rawLanTarget = etLanForwardTarget.text?.toString()?.trim().orEmpty()
             tvNetStatus.text = "Running live network self-test (port $port, TLS=$useTls)..."
             Thread {
-                val report = runLiveNetworkSelfTest(identity, currentTrust, host, port, useTls)
+                val report = runLiveNetworkSelfTest(
+                    identity = identity,
+                    trustStore = currentTrust,
+                    host = host,
+                    port = port,
+                    useTls = useTls,
+                    rawLanForwardTarget = rawLanTarget,
+                )
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     btnNetSelfTest.isEnabled = true
@@ -1637,6 +1657,126 @@ class MainActivity : AppCompatActivity() {
             } else {
                 startRigmeshVpnService(host, port, useTls)
             }
+        }
+
+        btnLanForwardCheck.setOnClickListener {
+            dismissKeyboard(etLanForwardTarget)
+            val host = extractHostOnly(etHost.text?.toString().orEmpty())
+            val useTls = swNetworkTls.isChecked
+            val defaultPort = if (useTls) 45131 else 45130
+            val port = etNetworkPort.text?.toString()?.trim()?.toIntOrNull() ?: defaultPort
+            if (host.isEmpty() || port !in 1..65_535) {
+                tvNetStatus.text = "Enter a valid paired host above and network port (1..65535)."
+                return@setOnClickListener
+            }
+            val currentTrust = store.loadTrustStore()
+            if (currentTrust.allPeers().none { !it.revoked }) {
+                tvNetStatus.text = "Pair with a PC host before checking a LAN forward route."
+                return@setOnClickListener
+            }
+            val target = try {
+                LanForwardTarget.parse(etLanForwardTarget.text?.toString().orEmpty())
+            } catch (e: IllegalArgumentException) {
+                tvNetStatus.text = e.message ?: "Invalid LAN forward target."
+                return@setOnClickListener
+            }
+            btnLanForwardCheck.isEnabled = false
+            tvNetStatus.text = "Checking LAN forward (${target.displayLabel()}) via port $port (TLS=$useTls)..."
+            Thread {
+                val report = runLanForwardCheck(identity, currentTrust, host, port, useTls, target)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    btnLanForwardCheck.isEnabled = true
+                    tvNetStatus.text = report
+                }
+            }.start()
+        }
+
+        btnToggleLanForward.setOnClickListener {
+            dismissKeyboard(etLanForwardTarget)
+            if (activeLanForwardServer != null) {
+                btnToggleLanForward.isEnabled = false
+                Thread {
+                    stopLanForwardOnly()
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            btnToggleLanForward.isEnabled = true
+                            refreshNetworkUi("Local LAN forward stopped.")
+                        }
+                    }
+                }.start()
+                return@setOnClickListener
+            }
+            val host = extractHostOnly(etHost.text?.toString().orEmpty())
+            val useTls = swNetworkTls.isChecked
+            val defaultPort = if (useTls) 45131 else 45130
+            val port = etNetworkPort.text?.toString()?.trim()?.toIntOrNull() ?: defaultPort
+            if (host.isEmpty() || port !in 1..65_535) {
+                tvNetStatus.text = "Enter a valid paired host above and network port (1..65535)."
+                return@setOnClickListener
+            }
+            val currentTrust = store.loadTrustStore()
+            if (currentTrust.allPeers().none { !it.revoked }) {
+                tvNetStatus.text = "Pair with a PC host before starting local LAN forward."
+                return@setOnClickListener
+            }
+            val target = try {
+                LanForwardTarget.parse(etLanForwardTarget.text?.toString().orEmpty())
+            } catch (e: IllegalArgumentException) {
+                tvNetStatus.text = e.message ?: "Invalid LAN forward target."
+                return@setOnClickListener
+            }
+            val startGen = lanForwardGeneration.incrementAndGet()
+            btnToggleLanForward.isEnabled = false
+            tvNetStatus.text = "Connecting encrypted tunnel for local LAN forward (:${LocalTcpForwardServer.DEFAULT_LOCAL_PORT})..."
+            Thread {
+                var client: NetworkTunnelClient? = null
+                var forwarder: LocalTcpForwardServer? = null
+                val msg = try {
+                    val profile = if (useTls) TrafficProfile.PublicWifi else TrafficProfile.DirectLan
+                    client = NetworkTunnelClient(identity, currentTrust, profile = profile)
+                    client.connect(host = host, port = port, useOuterTls = useTls)
+                    if (lanForwardGeneration.get() != startGen || isFinishing || isDestroyed) {
+                        runCatching { client.close() }
+                        "Local LAN forward start canceled."
+                    } else {
+                        forwarder = LocalTcpForwardServer(
+                            tunnelClient = client,
+                            target = target,
+                            bindHost = "127.0.0.1",
+                            bindPort = LocalTcpForwardServer.DEFAULT_LOCAL_PORT,
+                        )
+                        val bound = forwarder.start()
+                        val installed = synchronized(lanForwardLock) {
+                            if (lanForwardGeneration.get() == startGen && !isFinishing && !isDestroyed) {
+                                activeLanForwardTunnelClient = client
+                                activeLanForwardServer = forwarder
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (!installed) {
+                            runCatching { forwarder.close() }
+                            runCatching { client.close() }
+                            "Local LAN forward start canceled."
+                        } else {
+                            "LAN forward active on 127.0.0.1:$bound -> ${target.displayLabel()} " +
+                                "(cipher=${client.activeCipherSuite()?.wireName ?: "unknown"}, " +
+                                "pad=${client.activePaddingBucketBytes()}B, TLS=$useTls) [measured, android]"
+                        }
+                    }
+                } catch (e: Exception) {
+                    runCatching { forwarder?.close() }
+                    runCatching { client?.close() }
+                    "LAN forward failed: ${PrivacySanitizer.sanitizeString(e.message ?: "error")}"
+                }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    btnToggleLanForward.isEnabled = true
+                    refreshNetworkUi(msg)
+                }
+            }.start()
         }
 
         btnOffload.setOnClickListener {
@@ -2720,8 +2860,23 @@ class MainActivity : AppCompatActivity() {
         runCatching { client?.close() }
     }
 
+    private fun stopLanForwardOnly() {
+        val fwd: LocalTcpForwardServer?
+        val client: NetworkTunnelClient?
+        synchronized(lanForwardLock) {
+            lanForwardGeneration.incrementAndGet()
+            fwd = activeLanForwardServer
+            client = activeLanForwardTunnelClient
+            activeLanForwardServer = null
+            activeLanForwardTunnelClient = null
+        }
+        runCatching { fwd?.close() }
+        runCatching { client?.close() }
+    }
+
     private fun stopNetworkSessions() {
         stopSocksProxyOnly()
+        stopLanForwardOnly()
         runCatching {
             val stopIntent = Intent(this, RigmeshVpnService::class.java).apply {
                 action = RigmeshVpnService.ACTION_STOP
@@ -2736,6 +2891,8 @@ class MainActivity : AppCompatActivity() {
         }
         val socksRunning = activeSocksServer != null
         val socksConnected = activeProxyTunnelClient?.isConnected() == true
+        val lanForwardRunning = activeLanForwardServer != null
+        val lanForwardConnected = activeLanForwardTunnelClient?.isConnected() == true
         val vpnRunning = RigmeshVpnService.activeInstance?.currentState()?.running == true
         btnToggleSocksProxy.text = getString(
             if (socksRunning) R.string.net_btn_socks_stop else R.string.net_btn_socks_start,
@@ -2743,13 +2900,21 @@ class MainActivity : AppCompatActivity() {
         btnToggleVpn.text = getString(
             if (vpnRunning) R.string.net_btn_vpn_stop else R.string.net_btn_vpn_start,
         )
+        if (::btnToggleLanForward.isInitialized) {
+            btnToggleLanForward.text = getString(
+                if (lanForwardRunning) R.string.net_btn_lan_forward_stop else R.string.net_btn_lan_forward_start,
+            )
+        }
         if (statusOverride != null) {
-            val suffix = if (socksRunning && !socksConnected) {
-                "\n(Note: SOCKS5 tunnel dropped — tap Stop then Start to reconnect.)"
-            } else {
-                ""
+            val notes = buildString {
+                if (socksRunning && !socksConnected) {
+                    append("\n(Note: SOCKS5 tunnel dropped — tap Stop then Start to reconnect.)")
+                }
+                if (lanForwardRunning && !lanForwardConnected) {
+                    append("\n(Note: LAN forward tunnel dropped — tap Stop then Start to reconnect.)")
+                }
             }
-            tvNetStatus.text = statusOverride + suffix
+            tvNetStatus.text = statusOverride + notes
         }
     }
 
@@ -2839,12 +3004,50 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun runLanForwardCheck(
+        identity: DeviceIdentity,
+        trustStore: TrustStore,
+        host: String,
+        port: Int,
+        useTls: Boolean,
+        target: LanForwardTarget,
+    ): String {
+        val profile = if (useTls) TrafficProfile.PublicWifi else TrafficProfile.DirectLan
+        val client = NetworkTunnelClient(identity, trustStore, profile = profile)
+        return try {
+            val t0 = System.nanoTime()
+            client.connect(host = host, port = port, useOuterTls = useTls)
+            val hsMs = (System.nanoTime() - t0) / 1_000_000.0
+            val tOpen0 = System.nanoTime()
+            val stream = client.openStream(
+                kind = NetworkRouteKind.LanForward,
+                host = target.host,
+                port = target.port,
+                routeId = target.routeId,
+            )
+            val openMs = (System.nanoTime() - tOpen0) / 1_000_000.0
+            stream.close()
+            "LAN forward OK (${target.displayLabel()}, cipher=${client.activeCipherSuite()?.wireName ?: "?"}, " +
+                "pad=${client.activePaddingBucketBytes()}B, hs=${"%.1f".format(hsMs)} ms, " +
+                "open=${"%.1f".format(openMs)} ms, TLS=$useTls) [measured, android]"
+        } catch (e: SecurityException) {
+            "LAN forward rejected (${target.displayLabel()}): " +
+                "${PrivacySanitizer.sanitizeString(e.message ?: "policy_denied")} [measured, android]"
+        } catch (e: Exception) {
+            "LAN forward failed (${target.displayLabel()}): " +
+                PrivacySanitizer.sanitizeString(e.message ?: "error")
+        } finally {
+            runCatching { client.close() }
+        }
+    }
+
     private fun runLiveNetworkSelfTest(
         identity: DeviceIdentity,
         trustStore: TrustStore,
         host: String,
         port: Int,
         useTls: Boolean,
+        rawLanForwardTarget: String = "",
     ): String {
         val lines = mutableListOf<String>()
         val profile = if (useTls) TrafficProfile.PublicWifi else TrafficProfile.DirectLan
@@ -2944,6 +3147,38 @@ class MainActivity : AppCompatActivity() {
                 )
             } catch (e: SecurityException) {
                 lines.add("VpnExit: disabled (${PrivacySanitizer.sanitizeString(e.message ?: "denied")})")
+            }
+
+            // 5) Optional LanForward check when a target or route_id is entered in the Network card.
+            if (rawLanForwardTarget.isNotBlank()) {
+                val parsedTarget = try {
+                    LanForwardTarget.parse(rawLanForwardTarget)
+                } catch (e: IllegalArgumentException) {
+                    lines.add("LanForward: invalid target (${PrivacySanitizer.sanitizeString(e.message ?: "invalid")})")
+                    null
+                }
+                if (parsedTarget != null) {
+                    try {
+                        val tLf0 = System.nanoTime()
+                        val lfStream = client.openStream(
+                            kind = NetworkRouteKind.LanForward,
+                            host = parsedTarget.host,
+                            port = parsedTarget.port,
+                            routeId = parsedTarget.routeId,
+                        )
+                        val lfMs = (System.nanoTime() - tLf0) / 1_000_000.0
+                        lfStream.close()
+                        lines.add("LanForward (${parsedTarget.displayLabel()}): OK (${"%.1f".format(lfMs)} ms)")
+                    } catch (e: SecurityException) {
+                        lines.add(
+                            "LanForward (${parsedTarget.displayLabel()}): rejected (${PrivacySanitizer.sanitizeString(e.message ?: "denied")})",
+                        )
+                    } catch (e: Exception) {
+                        lines.add(
+                            "LanForward (${parsedTarget.displayLabel()}): failed (${PrivacySanitizer.sanitizeString(e.message ?: "error")})",
+                        )
+                    }
+                }
             }
 
             lines.add("Provenance: measured [android]")
