@@ -68,6 +68,7 @@ import org.valgorithms.rigmesh.security.DeviceIdentity
 import org.valgorithms.rigmesh.security.PairingManager
 import org.valgorithms.rigmesh.security.PersistentNodeStore
 import org.valgorithms.rigmesh.security.TrustStore
+import org.valgorithms.rigmesh.service.HostNodeStatus
 import org.valgorithms.rigmesh.service.RigmeshHostStreamService
 import org.valgorithms.rigmesh.service.RigmeshInputAccessibilityService
 import org.valgorithms.rigmesh.service.RigmeshNodeService
@@ -166,6 +167,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnScaleFullscreen: Button
     private lateinit var tvPhoneHostStatus: TextView
     private lateinit var btnTogglePhoneShare: Button
+    private lateinit var tvLanPairStatusView: TextView
+    private lateinit var btnHostPairingPin: Button
+    private lateinit var tvHostPairingPin: TextView
+    private lateinit var tvPoolView: TextView
+    private lateinit var btnSwitchHostView: Button
+    private lateinit var etHostView: TextInputEditText
+    private lateinit var tvHardwareView: TextView
+    private lateinit var swWorkerView: SwitchMaterial
+    private var pairingUiTickFuture: ScheduledFuture<*>? = null
     private lateinit var tvNetStatus: TextView
     private lateinit var btnToggleSocksProxy: Button
     private lateinit var btnToggleVpn: Button
@@ -222,17 +232,25 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, backPressedCallback)
 
         val tvLanPairStatus = findViewById<TextView>(R.id.tvLanPairStatus)
+        tvLanPairStatusView = tvLanPairStatus
         val btnScanLan = findViewById<Button>(R.id.btnScanLan)
+        btnHostPairingPin = findViewById(R.id.btnHostPairingPin)
+        tvHostPairingPin = findViewById(R.id.tvHostPairingPin)
         val btnSwitchHost = findViewById<Button>(R.id.btnSwitchHost)
+        btnSwitchHostView = btnSwitchHost
         val tvHardware = findViewById<TextView>(R.id.tvHardwareStatus)
+        tvHardwareView = tvHardware
         val tvPool = findViewById<TextView>(R.id.tvPoolStatus)
+        tvPoolView = tvPool
         val tvStream = findViewById<TextView>(R.id.tvStreamStatus)
         val tvUpdate = findViewById<TextView>(R.id.tvUpdateStatus)
         tvUpdateView = tvUpdate
         swAutoUpdateView = findViewById(R.id.swAutoUpdate)
         val btnCopyOffer = findViewById<Button>(R.id.btnCopyOffer)
         val swWorker = findViewById<SwitchMaterial>(R.id.swShareWorker)
+        swWorkerView = swWorker
         val etHost = findViewById<TextInputEditText>(R.id.etHostAddress)
+        etHostView = etHost
         val etInvite = findViewById<TextInputEditText>(R.id.etInviteCode)
         val btnOffload = findViewById<Button>(R.id.btnOffloadTest)
         tvNetStatus = findViewById(R.id.tvNetStatus)
@@ -340,6 +358,45 @@ class MainActivity : AppCompatActivity() {
         tvHardware.text = "ID: ${identity.peerId.take(14)} | Devices: ${inventory.getInt("device_count")} | Battery: ${snapshot.batteryPercent}% | ${verdict.reason}"
 
         refreshPairedUi(store, tvLanPairStatus, tvPool, btnSwitchHost, etHost, overwriteHostField = false)
+        RigmeshNodeService.stateListener = { status ->
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    refreshHostPairingUi(status)
+                }
+            }
+        }
+        RigmeshNodeService.onPeerPairedListener = { label, endpoint ->
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    val msg = "Paired with $label via LAN PIN!"
+                    refreshPairedUi(store, tvLanPairStatus, tvPool, btnSwitchHost, etHost, overwriteHostField = !endpoint.isNullOrBlank())
+                    refreshHostPairingUi(RigmeshNodeService.currentStatus)
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        refreshHostPairingUi(RigmeshNodeService.currentStatus)
+
+        btnHostPairingPin.setOnClickListener {
+            val openNow = RigmeshNodeService.currentStatus.pairing.open
+            if (openNow) {
+                try {
+                    startService(Intent(this, RigmeshNodeService::class.java).apply {
+                        action = RigmeshNodeService.ACTION_CLOSE_PAIRING
+                    })
+                } catch (_: Exception) {
+                }
+                tvHostPairingPin.visibility = View.GONE
+                btnHostPairingPin.text = "Open Pairing PIN (Let PCs Scan Me)"
+            } else {
+                val intent = Intent(this, RigmeshNodeService::class.java).apply {
+                    action = RigmeshNodeService.ACTION_OPEN_PAIRING
+                    putExtra(RigmeshNodeService.EXTRA_TTL_SECONDS, LanPairingCrypto.DEFAULT_WINDOW_SECONDS)
+                }
+                ContextCompat.startForegroundService(this, intent)
+                tvLanPairStatus.text = "Opening LAN pairing window on UDP :${LanPairingCrypto.DEFAULT_DISCOVERY_PORT}..."
+            }
+        }
 
         btnScanLan.setOnClickListener {
             dismissKeyboard(etInvite)
@@ -417,15 +474,28 @@ class MainActivity : AppCompatActivity() {
         }
 
         swWorker.setOnCheckedChangeListener { _, isChecked ->
-            val intent = Intent(this, RigmeshNodeService::class.java).apply {
-                action = if (isChecked) RigmeshNodeService.ACTION_START else RigmeshNodeService.ACTION_STOP
+            if (isChecked) {
+                ContextCompat.startForegroundService(
+                    this,
+                    Intent(this, RigmeshNodeService::class.java).apply {
+                        action = RigmeshNodeService.ACTION_START
+                    },
+                )
+            } else if (RigmeshNodeService.isRunning) {
+                try {
+                    startService(
+                        Intent(this, RigmeshNodeService::class.java).apply {
+                            action = RigmeshNodeService.ACTION_STOP
+                        },
+                    )
+                } catch (_: Exception) {
+                }
             }
-            startService(intent)
             tvHardware.text = if (isChecked) {
-                if (store.loadTrustStore().allPeers().isNotEmpty()) {
-                    "Worker listener started on port 45120 for paired peers. Guardrails active."
+                if (store.loadTrustStore().allPeers().any { !it.revoked }) {
+                    "Worker listener started on port 45120 (discoverable on UDP :45121). Guardrails active."
                 } else {
-                    "Worker listener requested (loopback until paired). Guardrail checks active."
+                    "Worker listener requested (loopback until paired; discoverable on UDP :45121)."
                 }
             } else {
                 "Worker listener stopped."
@@ -1646,8 +1716,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun restartWorkerIfEnabled(swWorker: SwitchMaterial) {
         if (!swWorker.isChecked) return
-        startService(Intent(this, RigmeshNodeService::class.java).apply { action = RigmeshNodeService.ACTION_STOP })
-        startService(Intent(this, RigmeshNodeService::class.java).apply { action = RigmeshNodeService.ACTION_START })
+        if (RigmeshNodeService.isRunning) {
+            try {
+                startService(Intent(this, RigmeshNodeService::class.java).apply { action = RigmeshNodeService.ACTION_STOP })
+            } catch (_: Exception) {
+            }
+        }
+        ContextCompat.startForegroundService(
+            this,
+            Intent(this, RigmeshNodeService::class.java).apply { action = RigmeshNodeService.ACTION_START },
+        )
     }
 
     private fun dismissKeyboard(view: View) {
@@ -1881,9 +1959,75 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun formatRemaining(seconds: Int): String {
+        val safe = seconds.coerceAtLeast(0)
+        val mins = safe / 60
+        val secs = safe % 60
+        return "${mins}m ${"%02d".format(secs)}s"
+    }
+
+    private fun refreshHostPairingUi(status: HostNodeStatus) {
+        if (!::btnHostPairingPin.isInitialized || !::tvHostPairingPin.isInitialized) return
+        val window = status.pairing
+        val nowUnix = System.currentTimeMillis() / 1000L
+        val liveRemaining = if (window.open) (window.expiresAtUnix - nowUnix).toInt().coerceAtLeast(0) else 0
+        val openNow = window.open && liveRemaining > 0 && window.formattedPin != null
+
+        if (openNow) {
+            btnHostPairingPin.text = "Close Pairing PIN"
+            tvHostPairingPin.visibility = View.VISIBLE
+            val portLabel = if (status.discoveryPort > 0) status.discoveryPort else LanPairingCrypto.DEFAULT_DISCOVERY_PORT
+            tvHostPairingPin.text = "PIN: ${window.formattedPin}  (${formatRemaining(liveRemaining)} left) • UDP :$portLabel\nOn Aurora/PC: click Scan LAN & Pair and enter this PIN."
+            startPairingUiTicker()
+        } else {
+            btnHostPairingPin.text = "Open Pairing PIN (Let PCs Scan Me)"
+            tvHostPairingPin.visibility = View.GONE
+            stopPairingUiTicker()
+        }
+
+        if (::tvLanPairStatusView.isInitialized && status.discoveryPort > 0 && !openNow) {
+            val pairedCount = if (::nodeStore.isInitialized) {
+                nodeStore.loadTrustStore().allPeers().count { !it.revoked }
+            } else {
+                0
+            }
+            if (pairedCount == 0) {
+                tvLanPairStatusView.text = "Discoverable on UDP :${status.discoveryPort}. Open a Pairing PIN or tap Scan."
+            }
+        }
+    }
+
+    private fun startPairingUiTicker() {
+        if (pairingUiTickFuture != null) return
+        try {
+            pairingUiTickFuture = feedbackExecutor.scheduleWithFixedDelay({
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) {
+                        stopPairingUiTicker()
+                        return@runOnUiThread
+                    }
+                    val status = RigmeshNodeService.currentStatus
+                    if (!status.pairing.open) {
+                        refreshHostPairingUi(status)
+                        stopPairingUiTicker()
+                    } else {
+                        refreshHostPairingUi(status)
+                    }
+                }
+            }, 1L, 1L, TimeUnit.SECONDS)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun stopPairingUiTicker() {
+        pairingUiTickFuture?.cancel(false)
+        pairingUiTickFuture = null
+    }
+
     override fun onResume() {
         super.onResume()
         refreshPhoneHostUi(null)
+        refreshHostPairingUi(RigmeshNodeService.currentStatus)
         if (::nodeStore.isInitialized && ::tvUpdateView.isInitialized && nodeStore.loadAutoUpdateEnabled()) {
             maybeInstallPendingApk()
             val now = System.currentTimeMillis()
@@ -2441,6 +2585,9 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         RigmeshHostStreamService.onStateChanged = null
         RigmeshVpnService.onStateChanged = null
+        RigmeshNodeService.stateListener = null
+        RigmeshNodeService.onPeerPairedListener = null
+        stopPairingUiTicker()
         updatePollFuture?.cancel(true)
         updatePollFuture = null
         disconnectRemoteSession()

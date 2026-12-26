@@ -65,6 +65,26 @@
                     android:text="Scan LAN &amp; Pair (6-Digit PIN)" />
 
                 <Button
+                    android:id="@+id/btnHostPairingPin"
+                    style="?attr/materialButtonOutlinedStyle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="Open Pairing PIN (Let PCs Scan Me)" />
+
+                <TextView
+                    android:id="@+id/tvHostPairingPin"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:background="#1E293B"
+                    android:fontFamily="monospace"
+                    android:padding="10dp"
+                    android:textColor="#6EE7B7"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+
+                <Button
                     android:id="@+id/btnSwitchHost"
                     style="?attr/materialButtonOutlinedStyle"
                     android:layout_width="match_parent"
