@@ -183,4 +183,65 @@ class HostPowerLocksTest {
         // Emergency stop always blocks keep-awake.
         assertFalse(KeepAwakeLeasePolicy.shouldHoldScreenAwake(prefEnabled = true, remoteLeaseRemainingSeconds = 600L, emergencyStopped = true, anyHostServiceActive = true))
     }
+
+    @Test
+    fun nodeServiceSyncHoldsNetworkAndOptionalScreenLocksAndReleasesIdempotently() {
+        assertFalse(RigmeshNodeService.shouldHoldNetworkPowerLocks(false, false, false))
+        assertTrue(RigmeshNodeService.shouldHoldNetworkPowerLocks(true, false, false))
+        assertTrue(RigmeshNodeService.shouldHoldNetworkPowerLocks(false, true, false))
+        assertTrue(RigmeshNodeService.shouldHoldNetworkPowerLocks(false, false, true))
+        assertTrue(RigmeshNodeService.shouldHoldNetworkPowerLocks(true, true, true))
+
+        val wake = FakeLockHandle()
+        val wifi = FakeLockHandle()
+        val screen = FakeLockHandle()
+        val locks = HostPowerLocks(wakeLock = wake, wifiLock = wifi, screenLock = screen)
+
+        // Idle -> stays released.
+        assertFalse(RigmeshNodeService.syncNodePowerLocks(locks, holdNetworkLocks = false, holdScreenAwake = false).anyHeld)
+        assertEquals(0, wake.acquireCalls)
+        assertEquals(0, wifi.acquireCalls)
+        assertEquals(0, screen.acquireCalls)
+
+        // Network listener active without keep-awake -> holds Wake+WiFi, not Screen.
+        val netOnly = RigmeshNodeService.syncNodePowerLocks(locks, holdNetworkLocks = true, holdScreenAwake = false)
+        assertTrue(netOnly.allHeld)
+        assertFalse(netOnly.screenLockHeld)
+        assertEquals(1, wake.acquireCalls)
+        assertEquals(1, wifi.acquireCalls)
+        assertEquals(0, screen.acquireCalls)
+
+        // Repeated call is idempotent.
+        assertTrue(RigmeshNodeService.syncNodePowerLocks(locks, holdNetworkLocks = true, holdScreenAwake = false).allHeld)
+        assertEquals(1, wake.acquireCalls)
+        assertEquals(1, wifi.acquireCalls)
+
+        // Enabling keep-awake adds Screen lock while retaining Wake+WiFi.
+        val netAndScreen = RigmeshNodeService.syncNodePowerLocks(locks, holdNetworkLocks = true, holdScreenAwake = true)
+        assertTrue(netAndScreen.allWithScreenHeld)
+        assertEquals(1, screen.acquireCalls)
+
+        // Clearing keep-awake releases only Screen lock.
+        val backToNet = RigmeshNodeService.syncNodePowerLocks(locks, holdNetworkLocks = true, holdScreenAwake = false)
+        assertTrue(backToNet.allHeld)
+        assertFalse(backToNet.screenLockHeld)
+        assertEquals(1, screen.releaseCalls)
+        assertEquals(0, wake.releaseCalls)
+        assertEquals(0, wifi.releaseCalls)
+
+        // All stopped -> releases everything idempotently.
+        assertFalse(RigmeshNodeService.syncNodePowerLocks(locks, holdNetworkLocks = false, holdScreenAwake = false).anyHeld)
+        assertFalse(RigmeshNodeService.syncNodePowerLocks(locks, holdNetworkLocks = false, holdScreenAwake = false).anyHeld)
+        assertEquals(1, wake.releaseCalls)
+        assertEquals(1, wifi.releaseCalls)
+
+        // Screen-only keep-awake lease acquires CPU+Screen.
+        val leaseOnly = RigmeshNodeService.syncNodePowerLocks(locks, holdNetworkLocks = false, holdScreenAwake = true)
+        assertTrue(leaseOnly.wakeLockHeld)
+        assertTrue(leaseOnly.screenLockHeld)
+        assertFalse(RigmeshNodeService.syncNodePowerLocks(locks, holdNetworkLocks = false, holdScreenAwake = false).anyHeld)
+
+        // Null lock container returns released state safely.
+        assertFalse(RigmeshNodeService.syncNodePowerLocks(null, holdNetworkLocks = true, holdScreenAwake = true).anyHeld)
+    }
 }

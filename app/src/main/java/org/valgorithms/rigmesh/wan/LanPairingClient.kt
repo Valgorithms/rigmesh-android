@@ -314,6 +314,7 @@ object LanPairingClient {
         "lifecycle",
         "stream_view",
         "input_pointer",
+        "input_keyboard",
         "input_gamepad",
     )
 
