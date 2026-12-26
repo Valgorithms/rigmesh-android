@@ -52,6 +52,7 @@ $trustStore = new TrustStore();
 $trustStore->trust($clientPub, 'kotlin-interop-client', [
     CapabilityScope::NetObserve,
     CapabilityScope::NetTunnelLoopback,
+    CapabilityScope::NetLanForward,
     CapabilityScope::NetVpnExit,
 ]);
 
@@ -60,9 +61,11 @@ $policy = new SharePolicy(
     enabledScopes: [
         CapabilityScope::NetObserve,
         CapabilityScope::NetTunnelLoopback,
+        CapabilityScope::NetLanForward,
         CapabilityScope::NetVpnExit,
     ],
     allowedTunnelPorts: [$echoPort],
+    allowedLanTargets: ["127.0.0.1:{$echoPort}"],
     allowInternetProxy: true,
     allowVpnExit: true,
     allowedProxyPorts: [80, 443],
@@ -82,6 +85,7 @@ $server->attachTunAdapter($serverTun);
 $tcpAddr = $server->listen('127.0.0.1:0');
 $tlsAddr = $server->listenTls('127.0.0.1:0');
 $server->registerRoute('echo', 'Interop Echo', NetworkRouteKind::Loopback, '127.0.0.1', $echoPort);
+$server->registerRoute('lan-echo', 'Interop LAN Forward Echo', NetworkRouteKind::LanForward, '127.0.0.1', $echoPort);
 
 // Periodically echo allowed packets written to serverTun back as downlink VPN replies.
 $loop->addPeriodicTimer(0.02, static function () use ($serverTun): void {
@@ -101,6 +105,7 @@ $info = [
     'tcp_port' => (int) parse_url($tcpAddr, PHP_URL_PORT),
     'tls_port' => (int) parse_url($tlsAddr, PHP_URL_PORT),
     'echo_port' => $echoPort,
+    'lan_route_id' => 'lan-echo',
     'server_pub_b64' => base64_encode($serverId->publicKey),
     'client_seed_b64' => base64_encode($clientSeed),
     'client_pub_b64' => base64_encode($clientPub),
