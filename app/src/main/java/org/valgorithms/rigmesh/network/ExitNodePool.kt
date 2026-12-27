@@ -278,6 +278,8 @@ class ExitNodePool(
         NetworkPathKind.TlsTcp -> 3
         NetworkPathKind.BlindRelayTcp -> 4
         NetworkPathKind.BlindRelayTls -> 5
+        NetworkPathKind.BluetoothPan -> 6
+        NetworkPathKind.BluetoothRfcomm -> 7
     }
 
     private fun recordEvent(fromKey: String?, toKey: String?, reason: String, nowMs: Long) {

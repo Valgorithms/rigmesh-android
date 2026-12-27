@@ -31,9 +31,10 @@ import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
 /**
- * Live JVM/Android TCP + outer TLS 1.3 client speaking RIGMESH-HS-V2 (or V1 fallback),
- * padded AEAD framing, directional forward-secret rekeying, RM01 control frames, and
- * RMX1 stream multiplexing wire-compatible with PHP `Valgorithms\Rigmesh\Network\NetworkServer`.
+ * Live JVM/Android TCP, outer TLS 1.3, Bluetooth RFCOMM, and stream tunnel client speaking
+ * RIGMESH-HS-V2 (or V1 fallback), padded AEAD framing, directional forward-secret rekeying,
+ * RM01 control frames, and RMX1 stream multiplexing wire-compatible with PHP
+ * `Valgorithms\Rigmesh\Network\NetworkServer`.
  */
 class NetworkTunnelClient(
     private val identity: DeviceIdentity,
@@ -51,14 +52,14 @@ class NetworkTunnelClient(
     private val closed = AtomicBoolean(false)
     private val streams = ConcurrentHashMap<Long, LogicalStream>()
 
-    @Volatile private var socket: Socket? = null
+    @Volatile private var transport: Closeable? = null
     @Volatile private var input: InputStream? = null
     @Volatile private var output: OutputStream? = null
     @Volatile private var txSession: SecureSession? = null
     @Volatile private var rxSession: SecureSession? = null
     @Volatile private var readerThread: Thread? = null
 
-    fun isConnected(): Boolean = !closed.get() && socket != null && txSession != null && rxSession != null
+    fun isConnected(): Boolean = !closed.get() && transport != null && txSession != null && rxSession != null
 
     fun activeCipherSuite(): CipherSuite? = txSession?.cipherSuite
 
@@ -82,62 +83,95 @@ class NetworkTunnelClient(
         paddingBucketBytes: Int = profileConfig.paddingBucketBytes,
     ) {
         check(!isConnected()) { "NetworkTunnelClient is already connected." }
-        closed.set(false)
 
         val rawSocket = Socket()
-        rawSocket.tcpNoDelay = true
-        if (socketProtector != null && !socketProtector(rawSocket)) {
-            rawSocket.close()
-            throw IOException("VpnService.protect() rejected outer tunnel socket.")
+        var transportSocket: Socket = rawSocket
+        try {
+            rawSocket.tcpNoDelay = true
+            if (socketProtector != null && !socketProtector(rawSocket)) {
+                throw IOException("VpnService.protect() rejected outer tunnel socket.")
+            }
+            rawSocket.connect(InetSocketAddress(host, port), timeoutMs)
+            rawSocket.soTimeout = timeoutMs
+
+            transportSocket = if (useOuterTls) {
+                val sslFactory = createOuterTlsSocketFactory()
+                val ssl = sslFactory.createSocket(rawSocket, host, port, true) as SSLSocket
+                ssl.enabledProtocols = ssl.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
+                ssl.startHandshake()
+                ssl
+            } else {
+                rawSocket
+            }
+
+            connectStreams(
+                inStream = transportSocket.getInputStream(),
+                outStream = transportSocket.getOutputStream(),
+                transportCloseable = transportSocket,
+                preferredCiphers = preferredCiphers,
+                paddingBucketBytes = paddingBucketBytes,
+                onHandshakeComplete = { transportSocket.soTimeout = 0 },
+            )
+        } catch (t: Throwable) {
+            runCatching { transportSocket.close() }
+            if (transportSocket !== rawSocket) {
+                runCatching { rawSocket.close() }
+            }
+            throw t
         }
-        rawSocket.connect(InetSocketAddress(host, port), timeoutMs)
-        rawSocket.soTimeout = timeoutMs
+    }
 
-        val transportSocket: Socket = if (useOuterTls) {
-            val sslFactory = createOuterTlsSocketFactory()
-            val ssl = sslFactory.createSocket(rawSocket, host, port, true) as SSLSocket
-            ssl.enabledProtocols = ssl.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
-            ssl.startHandshake()
-            ssl
-        } else {
-            rawSocket
+    /**
+     * Establish a RIGMESH-HS-V2 (or V1 fallback) encrypted multiplexed tunnel over any
+     * full-duplex byte stream (TCP socket, TLS socket, Bluetooth RFCOMM socket, or in-memory pipe).
+     */
+    fun connectStreams(
+        inStream: InputStream,
+        outStream: OutputStream,
+        transportCloseable: Closeable,
+        preferredCiphers: List<CipherSuite> = SecureSession.supportedCipherSuites(),
+        paddingBucketBytes: Int = profileConfig.paddingBucketBytes,
+        onHandshakeComplete: (() -> Unit)? = null,
+    ) {
+        check(!isConnected()) { "NetworkTunnelClient is already connected." }
+        closed.set(false)
+
+        try {
+            val handshake = SessionHandshake(
+                identity = identity,
+                trustStore = trustStore,
+                isServer = false,
+                preferredCiphers = preferredCiphers,
+                paddingBucketBytes = paddingBucketBytes,
+            )
+            val clientHello = handshake.createHello().put("op", "handshake_hello")
+            outStream.write(codec.encode(Frame(clientHello)))
+            outStream.flush()
+
+            val serverFrame = readExactOneRm01Frame(inStream)
+            val op = serverFrame.header.optString("op")
+            if (op != "handshake_hello") {
+                throw SecurityException(serverFrame.header.optString("error", "Handshake rejected by peer."))
+            }
+
+            val session = handshake.complete(serverFrame.header)
+            onHandshakeComplete?.invoke()
+
+            transport = transportCloseable
+            input = inStream
+            output = outStream
+            txSession = session
+            rxSession = session
+
+            val thread = Thread({ readLoop(inStream) }, "rigmesh-net-client-reader").apply {
+                isDaemon = true
+                start()
+            }
+            readerThread = thread
+        } catch (t: Throwable) {
+            runCatching { transportCloseable.close() }
+            throw t
         }
-
-        val inStream = transportSocket.getInputStream()
-        val outStream = transportSocket.getOutputStream()
-
-        val handshake = SessionHandshake(
-            identity = identity,
-            trustStore = trustStore,
-            isServer = false,
-            preferredCiphers = preferredCiphers,
-            paddingBucketBytes = paddingBucketBytes,
-        )
-        val clientHello = handshake.createHello().put("op", "handshake_hello")
-        outStream.write(codec.encode(Frame(clientHello)))
-        outStream.flush()
-
-        val serverFrame = readExactOneRm01Frame(inStream)
-        val op = serverFrame.header.optString("op")
-        if (op != "handshake_hello") {
-            transportSocket.close()
-            throw SecurityException(serverFrame.header.optString("error", "Handshake rejected by peer."))
-        }
-
-        val session = handshake.complete(serverFrame.header)
-        transportSocket.soTimeout = 0 // Blocking read loop uses clean socket close for shutdown.
-
-        socket = transportSocket
-        input = inStream
-        output = outStream
-        txSession = session
-        rxSession = session
-
-        val thread = Thread({ readLoop(inStream) }, "rigmesh-net-client-reader").apply {
-            isDaemon = true
-            start()
-        }
-        readerThread = thread
     }
 
     /**
@@ -153,7 +187,7 @@ class NetworkTunnelClient(
     ): LogicalStream {
         check(isConnected()) { "NetworkTunnelClient is not connected." }
         val streamId = nextStreamId.getAndAdd(2L)
-        val stream = LogicalStream(streamId, this)
+        val stream = LogicalStream(streamId, this, maxChunkBytes = profileConfig.maxChunkBytes)
         streams[streamId] = stream
 
         sendMuxFrame(MuxFrame.syn(streamId))
@@ -367,10 +401,10 @@ class NetworkTunnelClient(
             s.markReset()
         }
         try {
-            socket?.close()
+            transport?.close()
         } catch (_: Exception) {
         }
-        socket = null
+        transport = null
         input = null
         output = null
         txSession = null

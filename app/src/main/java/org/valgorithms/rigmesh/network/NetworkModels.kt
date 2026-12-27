@@ -27,6 +27,7 @@ enum class CipherSuite(val wireName: String) {
 enum class TrafficProfile(val wireName: String) {
     Auto("auto"),
     DirectLan("direct_lan"),
+    Bluetooth("bluetooth"),
     PublicWifi("public_wifi"),
     StrictFirewall("strict_firewall"),
     CellularMetered("cellular_metered"),
@@ -44,6 +45,8 @@ enum class TrafficProfile(val wireName: String) {
  */
 enum class NetworkPathKind(val wireName: String) {
     DirectLanTcp("direct_lan_tcp"),
+    BluetoothPan("bluetooth_pan"),
+    BluetoothRfcomm("bluetooth_rfcomm"),
     DirectWanUdp("direct_wan_udp"),
     DirectWanTcp("direct_wan_tcp"),
     TlsTcp("tls_tcp"),
@@ -126,6 +129,25 @@ data class TrafficProfileConfig(
                 ),
             )
 
+            TrafficProfile.Bluetooth -> TrafficProfileConfig(
+                profile = TrafficProfile.Bluetooth,
+                paddingBucketBytes = 0,
+                maxChunkBytes = 1_024,
+                keepaliveSeconds = 45,
+                requireOuterTls = false,
+                preferredPaths = listOf(
+                    NetworkPathKind.BluetoothPan,
+                    NetworkPathKind.BluetoothRfcomm,
+                    NetworkPathKind.DirectLanTcp,
+                    NetworkPathKind.TlsTcp,
+                    NetworkPathKind.BlindRelayTls,
+                ),
+                preferredCiphers = listOf(
+                    CipherSuite.XChaCha20Poly1305,
+                    CipherSuite.Aes256Gcm,
+                ),
+            )
+
             TrafficProfile.PublicWifi, TrafficProfile.Auto -> TrafficProfileConfig(
                 profile = TrafficProfile.PublicWifi,
                 paddingBucketBytes = 256,
@@ -183,6 +205,7 @@ data class ObservedNetworkConditions(
     val udpBlocked: Boolean = false,
     val directTcpBlocked: Boolean = false,
     val symmetricNat: Boolean = false,
+    val isBluetooth: Boolean = false,
 )
 
 /**
@@ -195,6 +218,9 @@ object NetworkConditionDetector {
         }
         if (conditions.isPublicOrCaptiveWifi) {
             return TrafficProfile.PublicWifi
+        }
+        if (conditions.isBluetooth && !conditions.isLanReachable && !conditions.isWifi && !conditions.isCellular) {
+            return TrafficProfile.Bluetooth
         }
         if (conditions.isCellular || (conditions.isMetered && !conditions.isLanReachable)) {
             return TrafficProfile.CellularMetered
