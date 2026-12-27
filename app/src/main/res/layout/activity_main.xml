@@ -239,6 +239,14 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:text="@string/net_btn_lan_forward_start" />
+
+                <Button
+                    android:id="@+id/btnBluetoothTest"
+                    style="?attr/materialButtonOutlinedStyle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="@string/net_btn_bluetooth_test" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

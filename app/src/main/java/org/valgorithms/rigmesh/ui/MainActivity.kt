@@ -1,5 +1,6 @@
 package org.valgorithms.rigmesh.ui
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ClipData
@@ -56,11 +57,14 @@ import org.valgorithms.rigmesh.bsm.BsmOperatorClient
 import org.valgorithms.rigmesh.bsm.BsmPanelSnapshot
 import org.valgorithms.rigmesh.bsm.BsmRegionState
 import org.valgorithms.rigmesh.hardware.AndroidHardwareDiscovery
+import org.valgorithms.rigmesh.network.BluetoothRfcommTransport
 import org.valgorithms.rigmesh.network.LanForwardTarget
 import org.valgorithms.rigmesh.network.LocalSocks5Server
 import org.valgorithms.rigmesh.network.LocalTcpForwardServer
+import org.valgorithms.rigmesh.network.NetworkPathKind
 import org.valgorithms.rigmesh.network.NetworkRouteKind
 import org.valgorithms.rigmesh.network.NetworkTunnelClient
+import org.valgorithms.rigmesh.network.PairedBluetoothPeer
 import org.valgorithms.rigmesh.network.Socks5Codec
 import org.valgorithms.rigmesh.network.TrafficProfile
 import org.valgorithms.rigmesh.network.VpnPacketCodec
@@ -194,6 +198,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etLanForwardTarget: TextInputEditText
     private lateinit var btnLanForwardCheck: Button
     private lateinit var btnToggleLanForward: Button
+    private lateinit var btnBluetoothTest: Button
     private lateinit var tvBsmStatus: TextView
     private lateinit var tvBsmHeadroom: TextView
     private lateinit var btnBsmRefresh: Button
@@ -260,6 +265,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val bluetoothConnectPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            startBluetoothTransportTestFlow()
+        } else {
+            val panState = if (BluetoothRfcommTransport.isBluetoothPanActive(this)) {
+                "active (${NetworkPathKind.BluetoothPan.wireName})"
+            } else {
+                "inactive"
+            }
+            val msg = "BT-PAN: $panState | BLUETOOTH_CONNECT permission denied (RFCOMM requires permission on Android 12+)."
+            if (::tvNetStatus.isInitialized) {
+                tvNetStatus.text = msg
+            }
+            Toast.makeText(this, "Bluetooth connect permission denied.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -297,6 +321,7 @@ class MainActivity : AppCompatActivity() {
         etLanForwardTarget = findViewById(R.id.etLanForwardTarget)
         btnLanForwardCheck = findViewById(R.id.btnLanForwardCheck)
         btnToggleLanForward = findViewById(R.id.btnToggleLanForward)
+        btnBluetoothTest = findViewById(R.id.btnBluetoothTest)
         val btnRedeemInvite = findViewById<Button>(R.id.btnRedeemInvite)
         val btnConnectStream = findViewById<Button>(R.id.btnConnectStream)
         mainScrollView = findViewById(R.id.mainScrollView)
@@ -1798,6 +1823,14 @@ class MainActivity : AppCompatActivity() {
             }.start()
         }
 
+        btnBluetoothTest.setOnClickListener {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !BluetoothRfcommTransport.hasConnectPermission(this)) {
+                bluetoothConnectPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+            } else {
+                startBluetoothTransportTestFlow()
+            }
+        }
+
         btnOffload.setOnClickListener {
             val target = etHost.text?.toString()?.trim().orEmpty()
             if (target.isEmpty() || !target.contains(':')) {
@@ -3022,6 +3055,74 @@ class MainActivity : AppCompatActivity() {
             }
             return code to PrivacySanitizer.sanitizeString(firstLine.take(60))
         }
+    }
+
+    private fun startBluetoothTransportTestFlow() {
+        val panActive = BluetoothRfcommTransport.isBluetoothPanActive(this)
+        val panLabel = if (panActive) {
+            "active (${NetworkPathKind.BluetoothPan.wireName})"
+        } else {
+            "inactive"
+        }
+        val pairedPeers = BluetoothRfcommTransport.listPairedPeers(this)
+        if (pairedPeers.isEmpty()) {
+            val msg = "BT-PAN: $panLabel | No paired Bluetooth devices found (enable Bluetooth and pair a Rigmesh host in Android Settings)."
+            tvNetStatus.text = msg
+            Toast.makeText(this, "No paired Bluetooth devices found.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        tvNetStatus.text = "BT-PAN: $panLabel | Found ${pairedPeers.size} paired Bluetooth device(s). Select one to test RFCOMM SPP."
+        val labels = pairedPeers.map { it.toSafeSummary() }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Bluetooth RFCOMM SPP Test")
+            .setItems(labels) { _, which ->
+                val chosen = pairedPeers[which]
+                runBluetoothRfcommHandshakeTest(chosen, panLabel)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun runBluetoothRfcommHandshakeTest(peer: PairedBluetoothPeer, panLabel: String) {
+        val currentTrust = nodeStore.loadTrustStore()
+        if (currentTrust.allPeers().none { !it.revoked }) {
+            val msg = "BT-PAN: $panLabel | Pair with a Rigmesh host before testing Bluetooth RFCOMM."
+            tvNetStatus.text = msg
+            Toast.makeText(this, "Pair with a Rigmesh host first.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val identity = nodeStore.loadOrCreateIdentity()
+        val safePeerName = peer.toSafeSummary()
+        btnBluetoothTest.isEnabled = false
+        tvNetStatus.text = "BT-PAN: $panLabel | Dialing Bluetooth RFCOMM SPP ($safePeerName)..."
+        Thread {
+            val report = try {
+                val t0 = System.nanoTime()
+                BluetoothRfcommTransport.connectTunnel(
+                    context = this,
+                    address = peer.address,
+                    identity = identity,
+                    trustStore = currentTrust,
+                    profile = TrafficProfile.Bluetooth,
+                ).use { client ->
+                    val hsMs = (System.nanoTime() - t0) / 1_000_000.0
+                    val cipher = client.activeCipherSuite()?.wireName ?: "unknown"
+                    val pad = client.activePaddingBucketBytes()
+                    "BT-PAN: $panLabel | BluetoothRfcomm (${NetworkPathKind.BluetoothRfcomm.wireName}) OK " +
+                        "($safePeerName, cipher=$cipher, pad=${pad}B, hs=${"%.1f".format(hsMs)} ms) [measured, android]"
+                }
+            } catch (e: Exception) {
+                val detail = PrivacySanitizer.sanitizeString(e.message ?: "error")
+                "BT-PAN: $panLabel | BluetoothRfcomm (${NetworkPathKind.BluetoothRfcomm.wireName}) failed " +
+                    "($safePeerName): $detail"
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                btnBluetoothTest.isEnabled = true
+                tvNetStatus.text = report
+            }
+        }.start()
     }
 
     private fun runLanForwardCheck(

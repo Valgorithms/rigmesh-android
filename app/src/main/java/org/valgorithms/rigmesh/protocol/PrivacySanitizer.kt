@@ -9,7 +9,8 @@ object PrivacySanitizer {
     private val sensitiveKeyFragments = listOf(
         "token", "secret", "password", "passwd", "api_key", "apikey",
         "private_key", "webhook", "authorization", "ssid", "bssid",
-        "wifi_name", "network_name", "mac_address", "mac", "ip_address",
+        "wifi_name", "network_name", "mac_address", "mac",
+        "bdaddr", "bt_addr", "bluetooth_addr", "ip_address",
         "ipv4", "ipv6", "hostname", "host_name", "computer_name",
         "username", "user_name",
     )
