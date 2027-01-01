@@ -229,6 +229,10 @@ class SecureSession(
     private val replayWindowWords: LongArray = LongArray(REPLAY_WINDOW_WORDS)
     private var bytesEncryptedCount: Long = 0L
     private var bytesDecryptedCount: Long = 0L
+    private val txNoncePrefix: ByteArray
+    private val rxNoncePrefix: ByteArray
+    private val txAdPrefix: ByteArray
+    private val rxAdPrefix: ByteArray
 
     init {
         require(txKey.size == 32 && rxKey.size == 32) { "Invalid AEAD session key length." }
@@ -239,6 +243,10 @@ class SecureSession(
         require(isCipherAvailable(cipherSuite)) {
             "Cipher suite '${cipherSuite.wireName}' is not available on this host."
         }
+        txNoncePrefix = deriveNoncePrefix(cipherSuite, txSalt, txDirTag)
+        rxNoncePrefix = deriveNoncePrefix(cipherSuite, rxSalt, rxDirTag)
+        txAdPrefix = txDirTag.toByteArray(StandardCharsets.US_ASCII)
+        rxAdPrefix = rxDirTag.toByteArray(StandardCharsets.US_ASCII)
     }
 
     fun sendSeq(): Long = synchronized(txLock) { sendSeq }
@@ -293,8 +301,8 @@ class SecureSession(
         sendSeq += 1L
         val seqBytes = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(sendSeq).array()
         val inner = applyPadding(plaintext)
-        val nonce = buildNonce(txSalt, txDirTag, seqBytes)
-        val ad = txDirTag.toByteArray(StandardCharsets.US_ASCII) + seqBytes
+        val nonce = txNoncePrefix + seqBytes
+        val ad = txAdPrefix + seqBytes
         val ct = when (cipherSuite) {
             CipherSuite.XChaCha20Poly1305 -> XChaCha20Poly1305.encrypt(inner, ad, nonce, txKey)
             CipherSuite.Aes256Gcm -> Aes256GcmAead.encrypt(inner, ad, nonce, txKey)
@@ -327,8 +335,8 @@ class SecureSession(
         }
 
         val ct = packet.copyOfRange(8, packet.size)
-        val nonce = buildNonce(rxSalt, rxDirTag, seqBytes)
-        val ad = rxDirTag.toByteArray(StandardCharsets.US_ASCII) + seqBytes
+        val nonce = rxNoncePrefix + seqBytes
+        val ad = rxAdPrefix + seqBytes
         val inner = try {
             when (cipherSuite) {
                 CipherSuite.XChaCha20Poly1305 -> XChaCha20Poly1305.decrypt(ct, ad, nonce, rxKey)
@@ -402,11 +410,11 @@ class SecureSession(
         }
     }
 
-    private fun buildNonce(salt: ByteArray, dirTag: String, seqBytes: ByteArray): ByteArray = when (cipherSuite) {
-        CipherSuite.XChaCha20Poly1305 -> salt + seqBytes // 16 + 8 = 24 bytes
-        CipherSuite.Aes256Gcm -> salt.copyOfRange(0, 4) + seqBytes // 4 + 8 = 12 bytes
+    private fun deriveNoncePrefix(suite: CipherSuite, salt: ByteArray, dirTag: String): ByteArray = when (suite) {
+        CipherSuite.XChaCha20Poly1305 -> salt.copyOf() // 16 + 8 = 24 bytes
+        CipherSuite.Aes256Gcm -> salt.copyOfRange(0, 4) // 4 + 8 = 12 bytes
         CipherSuite.Aegis256 ->
-            keyedBlake2b("RIGMESH-AEGIS256-NPUB|$dirTag".toByteArray(StandardCharsets.US_ASCII), salt, 24) + seqBytes
+            keyedBlake2b("RIGMESH-AEGIS256-NPUB|$dirTag".toByteArray(StandardCharsets.US_ASCII), salt, 24)
     }
 
     private fun applyPadding(plaintext: ByteArray): ByteArray {

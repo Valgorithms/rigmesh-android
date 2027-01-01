@@ -18,7 +18,20 @@ object PrivacySanitizer {
     private val exactSensitiveKeys = setOf("ip", "mac", "address", "host")
     private val macRegex = Regex("\\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\\b")
     private val ipv4Regex = Regex("\\b(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\b")
-    private val ipv6Regex = Regex("\\b(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{0,4}\\b")
+    private val ipv6Regex = Regex(
+        "(?<![0-9A-Za-z:])(?:" +
+            "(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|" +
+            "(?:[0-9A-Fa-f]{1,4}:){1,7}:|" +
+            "(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|" +
+            "(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|" +
+            "(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|" +
+            "(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|" +
+            "(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|" +
+            "[0-9A-Fa-f]{1,4}:(?::[0-9A-Fa-f]{1,4}){1,6}|" +
+            "::(?:ffff(?::0{1,4})?:)?(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)|" +
+            ":(?:(?::[0-9A-Fa-f]{1,4}){1,7}|:)" +
+            ")(?:%[A-Za-z0-9_.-]+)?(?![0-9A-Za-z:])"
+    )
     private val winUserBsRegex = Regex("(?i)([A-Z]:\\\\Users\\\\)[^\\\\/\\s\"']+")
     private val winUserFsRegex = Regex("(?i)([A-Z]:/Users/)[^/\\s\"']+")
     private val posixUserRegex = Regex("(/(?:home|Users)/)[^/\\s\"']+")
@@ -34,8 +47,8 @@ object PrivacySanitizer {
     fun sanitizeString(input: String): String {
         var text = input
         text = macRegex.replace(text, "[REDACTED_MAC]")
-        text = ipv4Regex.replace(text, "[REDACTED_IP]")
         text = ipv6Regex.replace(text, "[REDACTED_IP]")
+        text = ipv4Regex.replace(text, "[REDACTED_IP]")
         text = winUserBsRegex.replace(text, "$1[REDACTED_USER]")
         text = winUserFsRegex.replace(text, "$1[REDACTED_USER]")
         text = posixUserRegex.replace(text, "$1[REDACTED_USER]")
